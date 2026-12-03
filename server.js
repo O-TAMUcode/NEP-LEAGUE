@@ -1,7 +1,12 @@
 'use strict';
 // クイズリーグ: 1ファイル完結・依存パッケージなしのリアルタイムクイズアプリ
 // サーバー(下)と画面(HTML/CSS/クライアントJS)をすべてこのファイルに含みます。
-// 配信はSSE(Server-Sent Events)、操作はPOST。状態はメモリ上に保持します。
+//
+// ステージの種類
+//   choice  : 4択クイズ
+//   text    : 入力式クイズ
+//   bomber  : ファイブボンバー(答えが複数あるお題に、順番に答える。時間切れで爆発)
+//   trocco  : トロッコアドベンチャー(二択を全員で選び、多数派が正解なら進む)
 const http = require('http');
 const crypto = require('crypto');
 
@@ -16,6 +21,7 @@ const rooms = new Map();
 const token = () => crypto.randomBytes(16).toString('hex');
 const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
 const clean = (s, n) => String(s ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, n);
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
 
 // ひらがな/カタカナ、全角/半角、大文字/小文字、空白の違いを無視して比較する
 function norm(s) {
@@ -25,17 +31,73 @@ function norm(s) {
     .replace(/\s+/g, '')
     .replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
 }
+const splitAlts = (s) => String(s ?? '').split(/[\/／]/).map((x) => clean(x, 60)).filter(Boolean).slice(0, 12);
 
+// ---- 問題セットの検証・整形(正解はサーバー側にだけ持つ) ----
 function sanitizeQuiz(raw) {
   if (!raw || !Array.isArray(raw.questions) || !raw.questions.length) throw err('問題が1つもありません');
-  const questions = raw.questions.slice(0, 50).map((q, i) => {
+  const items = raw.questions.slice(0, 50).map((q, i) => {
     const n = `Q${i + 1}: `;
+    const mult = [1, 2, 3].includes(+q.mult) ? +q.mult : 1;
+
+    if (q.type === 'bomber') {
+      const text = clean(q.text, 120);
+      if (!text) throw err(n + 'お題が空です');
+      const answers = [];
+      String(q.answers ?? '').split('\n').slice(0, 40).forEach((line) => {
+        const alts = splitAlts(line);
+        if (alts.length) answers.push({ show: alts[0], acc: alts.map(norm) });
+      });
+      if (answers.length < 3) throw err(n + '答えを3つ以上入力してください（1行に1つ）');
+      const need = Math.min(answers.length, Math.max(3, Math.min(10, +q.need || 5)));
+      const limitSec = [20, 30, 45, 60, 90].includes(+q.limit) ? +q.limit : 30;
+      return { type: 'bomber', text, limitSec, mult, need, answers };
+    }
+
+    if (q.type === 'trocco') {
+      const steps = (Array.isArray(q.steps) ? q.steps : []).slice(0, 5).map((s, k) => {
+        const text = clean(s.text, 120);
+        const l = clean(s.left, 40);
+        const r = clean(s.right, 40);
+        if (!text || !l || !r) throw err(`${n}${k + 1}問目の問題文と2つの選択肢を入力してください`);
+        return { text, choices: [l, r], correct: +s.correct === 1 ? 1 : 0 };
+      });
+      if (!steps.length) throw err(n + '二択問題を1つ以上入力してください');
+      const limitSec = [5, 8, 10, 15, 20].includes(+q.limit) ? +q.limit : 10;
+      return { type: 'trocco', text: clean(q.text, 40) || 'トロッコアドベンチャー', limitSec, mult, steps };
+    }
+
+    if (q.type === 'kanji') {
+      const steps = (Array.isArray(q.steps) ? q.steps : []).slice(0, 5).map((s, k) => {
+        const text = clean(s.text, 120);
+        const list = splitAlts(String(s.answers ?? '').replace(/\n/g, '/'));
+        if (!text || !list.length) throw err(`${n}${k + 1}問目の問題文と正解を入力してください`);
+        return { text, acc: list.map(norm), show: list[0] };
+      });
+      if (!steps.length) throw err(n + '問題を1つ以上入力してください');
+      const limitSec = [10, 15, 20, 30].includes(+q.limit) ? +q.limit : 15;
+      return { type: 'kanji', text: clean(q.text, 40) || 'ファイブツアーズ', limitSec, mult, steps };
+    }
+
+    if (q.type === 'balloon') {
+      const steps = (Array.isArray(q.steps) ? q.steps : []).slice(0, 5).map((s, k) => {
+        const text = clean(s.text, 120);
+        const value = Math.round(Number(s.value));
+        if (!text || s.value === '' || s.value === null || !Number.isFinite(value) || value < 0 || value > 100) {
+          throw err(`${n}${k + 1}問目の問題文と正解（0〜100）を入力してください`);
+        }
+        return { text, value };
+      });
+      if (!steps.length) throw err(n + '問題を1つ以上入力してください');
+      const limitSec = [15, 20, 30, 45].includes(+q.limit) ? +q.limit : 20;
+      return { type: 'balloon', text: clean(q.text, 40) || 'パーセントバルーン', limitSec, mult, steps };
+    }
+
     const text = clean(q.text, 200);
     if (!text) throw err(n + '問題文が空です');
     const limitSec = [10, 15, 20, 30, 60].includes(+q.limit) ? +q.limit : 20;
-    const mult = [1, 2, 3].includes(+q.mult) ? +q.mult : 1;
     if (q.type === 'text') {
-      const list = String(q.answers ?? '').split(/[\/／\n]/).map((s) => clean(s, 60)).filter(Boolean).slice(0, 10);
+      const list = splitAlts(String(q.answers ?? '').replace(/\n/g, '/'));
       if (!list.length) throw err(n + '正解が空です');
       return { type: 'text', text, limitSec, mult, acc: list.map(norm), show: list[0] };
     }
@@ -48,8 +110,64 @@ function sanitizeQuiz(raw) {
     const choices = idx.map((k) => clean(src[k], 60));
     return { type: 'choice', text, limitSec, mult, choices, correct, show: choices[correct] };
   });
-  return { title: clean(raw.title, 40) || 'クイズ', questions };
+  return { title: clean(raw.title, 40) || 'クイズ', items };
 }
+
+// ---- 見本(「サンプルを追加」と、ひとりで試すデモプレイで使う) ----
+const Q_FUJI = { type: 'choice', text: '日本でいちばん高い山はどれ？', choices: ['富士山', '北岳', '穂高岳', '御嶽山'], correct: 0, limit: 15 };
+const Q_SANMA = { type: 'choice', text: '「秋刀魚」の読み方は？', choices: ['さんま', 'いわし', 'さば', 'あじ'], correct: 0, limit: 15 };
+const Q_KAGAWA = { type: 'choice', text: '面積がいちばん小さい都道府県は？', choices: ['香川県', '大阪府', '東京都', '沖縄県'], correct: 0, limit: 20 };
+const Q_365 = { type: 'text', text: 'うるう年ではない年は、1年が何日？（数字で）', answers: '365/365日', limit: 20, mult: 2 };
+const B_RAINBOW = {
+  type: 'bomber', text: '虹の色を答えよ（7色のうち5つ）', need: 5, limit: 30,
+  answers: '赤/あか/赤色/レッド\n橙/だいだい/オレンジ/橙色\n黄/きいろ/黄色/イエロー\n緑/みどり/緑色/グリーン\n青/あお/青色/ブルー\n藍/あい/藍色/インディゴ\n紫/むらさき/紫色/パープル',
+};
+const B_ETO = {
+  type: 'bomber', text: '十二支の動物を答えよ（12のうち6つ）', need: 6, limit: 30,
+  answers: 'ねずみ/ネズミ/鼠/子\nうし/ウシ/牛/丑\nとら/トラ/虎/寅\nうさぎ/ウサギ/兎/卯\nたつ/タツ/竜/龍/辰/りゅう\nへび/ヘビ/蛇/巳\nうま/ウマ/馬/午\nひつじ/ヒツジ/羊/未\nさる/サル/猿/申\nとり/トリ/鶏/にわとり/酉\nいぬ/イヌ/犬/戌\nいのしし/イノシシ/猪/亥',
+};
+const K_TOURS = {
+  type: 'kanji', text: 'ファイブツアーズ', limit: 15,
+  steps: [
+    { text: '「憂鬱」の読みは？', answers: 'ゆううつ' },
+    { text: '「躊躇」の読みは？', answers: 'ちゅうちょ' },
+    { text: '「漸く」の読みは？', answers: 'ようやく' },
+    { text: '「蔑ろ」の読みは？', answers: 'ないがしろ' },
+    { text: '漢字で書け：「かんぺき」', answers: '完璧' },
+  ],
+};
+const P_BALLOON = {
+  type: 'balloon', text: 'パーセントバルーン', limit: 20,
+  steps: [
+    { text: '日本人のうち、血液型がA型の人の割合は？', value: 38 },
+    { text: '日本の国土のうち、森林が占める割合は？', value: 67 },
+    { text: '地球の表面のうち、海が占める割合は？', value: 71 },
+    { text: '空気に含まれる酸素の割合は？', value: 21 },
+    { text: '日本の人口のうち、東京都に住んでいる人の割合は？', value: 11 },
+  ],
+};
+const T_TROCCO = {
+  type: 'trocco', text: 'トロッコアドベンチャー', limit: 10,
+  steps: [
+    { text: '日本でいちばん長い川は？', left: '信濃川', right: '利根川', correct: 0 },
+    { text: '1円玉の重さは？', left: '2g', right: '1g', correct: 1 },
+    { text: '高いのはどっち？', left: '東京タワー', right: '東京スカイツリー', correct: 1 },
+    { text: 'サッカーで、試合中にピッチにいる1チームの人数は？', left: '11人', right: '12人', correct: 0 },
+    { text: '日本の国鳥は？', left: 'キジ', right: 'ツル', correct: 0 },
+  ],
+};
+const SAMPLE = { title: 'サンプル：フルコース', questions: [Q_FUJI, Q_SANMA, B_RAINBOW, K_TOURS, Q_KAGAWA, P_BALLOON, Q_365, T_TROCCO] };
+const DEMOS = {
+  quiz: { title: 'デモ：クイズ', questions: [Q_FUJI, Q_SANMA, Q_KAGAWA, Q_365] },
+  bomber: { title: 'デモ：ファイブボンバー', questions: [B_RAINBOW, B_ETO] },
+  trocco: { title: 'デモ：トロッコアドベンチャー', questions: [T_TROCCO] },
+  kanji: { title: 'デモ：ファイブツアーズ', questions: [K_TOURS] },
+  balloon: { title: 'デモ：パーセントバルーン', questions: [P_BALLOON] },
+  full: SAMPLE,
+};
+
+// ---- 部屋 ----
+const BOT_NAMES = ['CPUハナ', 'CPUソラ', 'CPUケン', 'CPUミオ', 'CPUリク', 'CPUユイ'];
 
 function newCode() {
   for (let t = 0; t < 50; t++) {
@@ -58,26 +176,94 @@ function newCode() {
   }
   throw err('ルームを作成できませんでした。しばらくしてからもう一度お試しください', 503);
 }
+function makeRoom(quiz) {
+  if (rooms.size >= MAX_ROOMS) throw err('ただいま混み合っています。しばらくしてからお試しください', 503);
+  const room = {
+    code: newCode(), hostToken: token(), quiz, phase: 'lobby', qIndex: -1, step: 0, startedAt: 0,
+    players: new Map(), cur: new Map(), clients: new Set(), reveal: null, bomber: null, run: null,
+    timer: null, botTimers: [], autoTimer: null, auto: false, autoStarted: false, lastActive: Date.now(),
+  };
+  rooms.set(room.code, room);
+  return room;
+}
+function addPlayer(room, name, extra) {
+  const pl = {
+    id: 'p' + crypto.randomBytes(5).toString('hex'), token: token(), name, total: 0, streak: 0,
+    last: null, conns: 0, joinedAt: Date.now(), ...extra,
+  };
+  room.players.set(pl.id, pl);
+  return pl;
+}
+function addBot(room) {
+  const used = new Set([...room.players.values()].map((p) => p.name));
+  const name = BOT_NAMES.find((n) => !used.has(n));
+  if (!name) return null;
+  return addPlayer(room, name, { bot: true, conns: 1, skill: 0.45 + Math.random() * 0.35 });
+}
+const connectedPlayers = (room) => [...room.players.values()].filter((p) => p.conns > 0);
+const curItem = (room) => room.quiz.items[room.qIndex];
 
 // ---- 状態をクライアント向けの形にする(正解は公開フェーズまで含めない) ----
-function connectedPlayers(room) {
-  return [...room.players.values()].filter((p) => p.conns > 0);
+function viewQuestion(room, it) {
+  const base = { type: it.type, text: it.text, limitSec: it.limitSec, mult: it.mult };
+  if (it.type === 'choice') base.choices = it.choices;
+  if (it.type === 'bomber') {
+    const b = room.bomber;
+    const turn = b.turnPid && room.players.get(b.turnPid);
+    base.need = it.need;
+    base.found = b.found.map((f) => ({ show: it.answers[f.idx].show, by: f.name }));
+    base.turn = turn ? { pid: turn.id, name: turn.name } : null;
+    base.wrongs = b.wrongs.slice(-5);
+  }
+  if (it.type === 'trocco') {
+    const s = it.steps[room.step];
+    base.title = it.text;
+    base.text = s.text;
+    base.choices = s.choices;
+    base.step = room.step;
+    base.steps = it.steps.length;
+    base.results = room.run.results.map((r) => ({ ok: r.ok }));
+    let l = 0;
+    let r = 0;
+    for (const a of room.cur.values()) { if (a.v === 0) l++; else r++; }
+    base.votes = { l, r };
+  }
+  if (it.type === 'kanji') {
+    const s = it.steps[room.step];
+    const turn = room.players.get(room.run.turnPid);
+    base.title = it.text;
+    base.text = s.text;
+    base.step = room.step;
+    base.steps = it.steps.length;
+    base.results = room.run.results.map((r) => ({ ok: r.ok, name: r.name }));
+    base.turn = turn ? { pid: turn.id, name: turn.name } : null;
+  }
+  if (it.type === 'balloon') {
+    const s = it.steps[room.step];
+    base.title = it.text;
+    base.text = s.text;
+    base.step = room.step;
+    base.steps = it.steps.length;
+    base.balloons = room.run.balloons;
+  }
+  return base;
 }
 
 function view(room, client) {
   const players = [...room.players.values()];
-  const q = room.quiz.questions[room.qIndex];
-  const ansMap = room.answers.get(room.qIndex);
+  const it = room.qIndex >= 0 ? curItem(room) : null;
   const v = {
     role: client.role,
+    auto: room.auto,
     code: room.code,
     title: room.quiz.title,
     phase: room.phase,
     qIndex: room.qIndex,
-    total: room.quiz.questions.length,
-    players: players.map((p) => ({ id: p.id, name: p.name })),
+    step: room.step,
+    total: room.quiz.items.length,
+    players: players.map((p) => ({ id: p.id, name: p.name, bot: !!p.bot })),
     connected: connectedPlayers(room).length,
-    answered: ansMap ? ansMap.size : 0,
+    answered: room.cur.size,
     board: players
       .map((p) => ({ id: p.id, name: p.name, total: p.total, streak: p.streak, last: p.last }))
       .sort((a, b) => b.total - a.total),
@@ -86,15 +272,13 @@ function view(room, client) {
     reveal: null,
     me: null,
   };
-  if (q && (room.phase === 'question' || room.phase === 'reveal')) {
-    v.question = { text: q.text, type: q.type, choices: q.choices || null, limitSec: q.limitSec, mult: q.mult };
-  }
-  if (room.phase === 'question') v.remainingMs = Math.max(0, q.limitSec * 1000 - (Date.now() - room.startedAt));
+  if (it && (room.phase === 'question' || room.phase === 'reveal')) v.question = viewQuestion(room, it);
+  if (room.phase === 'question') v.remainingMs = Math.max(0, it.limitSec * 1000 - (Date.now() - room.startedAt));
   if (room.phase === 'reveal' || room.phase === 'final') v.reveal = room.reveal;
   if (client.role === 'player') {
     const p = room.players.get(client.pid);
     if (p) {
-      const a = ansMap && ansMap.get(p.id);
+      const a = room.cur.get(p.id);
       v.me = { id: p.id, name: p.name, answered: !!a, v: a ? a.v : null };
     }
   }
@@ -110,31 +294,85 @@ function broadcast(room) {
 }
 
 // ---- ゲーム進行 ----
-function startQuestion(room, i) {
+function clearTimers(room) {
   clearTimeout(room.timer);
-  const q = room.quiz.questions[i];
+  clearTimeout(room.autoTimer);
+  room.botTimers.forEach(clearTimeout);
+  room.botTimers = [];
+}
+
+function beginTimer(room, it) {
   room.phase = 'question';
-  room.qIndex = i;
   room.startedAt = Date.now();
   room.reveal = null;
-  room.answers.set(i, new Map());
-  room.timer = setTimeout(() => reveal(room), q.limitSec * 1000 + GRACE_MS + 100);
+  room.timer = setTimeout(() => reveal(room), it.limitSec * 1000 + GRACE_MS + 100);
+  scheduleBots(room);
   broadcast(room);
 }
 
-function isCorrect(q, v) {
-  if (q.type === 'choice') return Number.isInteger(v) && v === q.correct;
-  return q.acc.includes(norm(v));
+function startItem(room, i) {
+  clearTimers(room);
+  room.qIndex = i;
+  room.step = 0;
+  room.cur = new Map();
+  const it = curItem(room);
+  if (it.type === 'bomber') room.bomber = { found: [], wrongs: [], turnPid: nextTurn(room, null), pts: new Map() };
+  if (it.type === 'trocco') room.run = { alive: true, results: [] };
+  if (it.type === 'kanji') room.run = { alive: true, results: [], turnPid: nextTurn(room, null) };
+  if (it.type === 'balloon') room.run = { alive: true, results: [], balloons: 100 };
+  beginTimer(room, it);
+}
+
+function startStep(room) {
+  clearTimers(room);
+  room.step += 1;
+  room.cur = new Map();
+  const it = curItem(room);
+  if (it.type === 'kanji') room.run.turnPid = nextTurn(room, room.run.turnPid);
+  beginTimer(room, it);
+}
+
+const STEPPED = ['trocco', 'kanji', 'balloon'];
+
+function advance(room) {
+  if (room.phase !== 'reveal') return;
+  const it = curItem(room);
+  if (STEPPED.includes(it.type) && room.run.alive && room.step + 1 < it.steps.length) return startStep(room);
+  if (room.qIndex + 1 < room.quiz.items.length) return startItem(room, room.qIndex + 1);
+  clearTimers(room);
+  room.phase = 'final';
+  broadcast(room);
+}
+
+function afterReveal(room, autoDelayMs) {
+  room.phase = 'reveal';
+  broadcast(room);
+  if (room.auto) room.autoTimer = setTimeout(() => advance(room), autoDelayMs);
+}
+
+function isCorrect(it, v) {
+  if (it.type === 'choice') return Number.isInteger(v) && v === it.correct;
+  return it.acc.includes(norm(v));
 }
 
 function reveal(room) {
   if (room.phase !== 'question') return;
   clearTimeout(room.timer);
+  room.botTimers.forEach(clearTimeout);
+  room.botTimers = [];
+  const it = curItem(room);
+  if (it.type === 'bomber') return revealBomber(room, it);
+  if (it.type === 'trocco') return revealTrocco(room, it);
+  if (it.type === 'kanji') return revealKanji(room, it);
+  if (it.type === 'balloon') return revealBalloon(room, it);
+  return revealQuiz(room, it);
+}
+
+function revealQuiz(room, it) {
   const i = room.qIndex;
-  const q = room.quiz.questions[i];
-  const ans = room.answers.get(i) || new Map();
-  const limit = q.limitSec * 1000;
-  const dist = q.type === 'choice' ? q.choices.map(() => 0) : null;
+  const ans = room.cur;
+  const limit = it.limitSec * 1000;
+  const dist = it.type === 'choice' ? it.choices.map(() => 0) : null;
   let nCorrect = 0;
   for (const p of room.players.values()) {
     const a = ans.get(p.id);
@@ -142,38 +380,439 @@ function reveal(room) {
     let pts = 0;
     if (a) {
       if (dist && Number.isInteger(a.v) && dist[a.v] !== undefined) dist[a.v]++;
-      ok = isCorrect(q, a.v);
+      ok = isCorrect(it, a.v);
     }
     if (ok) {
       p.streak += 1;
       nCorrect++;
       const base = Math.round(500 + 500 * (1 - Math.min(a.ms, limit) / limit));
       const bonus = Math.min(p.streak - 1, 3) * 50;
-      pts = Math.round((base + bonus) * q.mult);
+      pts = Math.round((base + bonus) * it.mult);
     } else {
       p.streak = 0;
     }
     p.total += pts;
     p.last = { q: i, ok, pts, answered: !!a };
   }
-  room.reveal = { q: i, show: q.show, correct: q.type === 'choice' ? q.correct : null, dist, nCorrect, nAns: ans.size };
-  room.phase = 'reveal';
+  room.reveal = { kind: 'quiz', q: i, show: it.show, correct: it.type === 'choice' ? it.correct : null, dist, nCorrect, nAns: ans.size };
+  afterReveal(room, 5500);
+}
+
+// ---- ファイブボンバー ----
+function nextTurn(room, afterPid) {
+  const all = [...room.players.values()];
+  if (!all.length) return null;
+  const start = afterPid ? all.findIndex((p) => p.id === afterPid) + 1 : 0;
+  for (let k = 0; k < all.length; k++) {
+    const p = all[(start + k) % all.length];
+    if (p.conns > 0) return p.id;
+  }
+  return null;
+}
+
+function bomberTry(room, pl, text) {
+  const it = curItem(room);
+  const b = room.bomber;
+  const n = norm(text);
+  const free = it.answers.findIndex((a, k) => a.acc.includes(n) && !b.found.some((f) => f.idx === k));
+  if (free < 0) {
+    if (it.answers.some((a) => a.acc.includes(n))) return 'dup';
+    b.wrongs.push({ name: pl.name, text: clean(text, 30) });
+    if (b.wrongs.length > 20) b.wrongs.shift();
+    broadcast(room);
+    return 'ng';
+  }
+  b.found.push({ idx: free, pid: pl.id, name: pl.name });
+  b.pts.set(pl.id, (b.pts.get(pl.id) || 0) + 100 * it.mult);
+  if (b.found.length >= it.need) { reveal(room); return 'ok'; }
+  b.turnPid = nextTurn(room, pl.id);
   broadcast(room);
+  botTurn(room);
+  return 'ok';
+}
+
+function revealBomber(room, it) {
+  const b = room.bomber;
+  const success = b.found.length >= it.need;
+  for (const p of room.players.values()) {
+    const earned = b.pts.get(p.id) || 0;
+    const pts = earned + (success ? 200 * it.mult : 0);
+    p.total += pts;
+    p.last = { q: room.qIndex, ok: pts > 0, pts, answered: true };
+  }
+  room.reveal = {
+    kind: 'bomber', q: room.qIndex, success, need: it.need,
+    missed: it.answers.filter((a, k) => !b.found.some((f) => f.idx === k)).map((a) => a.show).slice(0, 24),
+  };
+  afterReveal(room, 8000);
+}
+
+// ---- トロッコアドベンチャー ----
+function revealTrocco(room, it) {
+  const s = it.steps[room.step];
+  const last = room.step === it.steps.length - 1;
+  let l = 0;
+  let r = 0;
+  for (const a of room.cur.values()) { if (a.v === 0) l++; else r++; }
+  const majority = l > r ? 0 : r > l ? 1 : null;
+  const ok = majority !== null && majority === s.correct;
+  const cleared = ok && last;
+  for (const p of room.players.values()) {
+    const a = room.cur.get(p.id);
+    const good = !!a && a.v === s.correct;
+    const pts = (good ? 100 * it.mult : 0) + (cleared ? 300 * it.mult : 0);
+    p.total += pts;
+    p.last = { q: room.qIndex, ok: good, pts, answered: !!a };
+  }
+  room.run.results.push({ ok, l, r });
+  if (!ok) room.run.alive = false;
+  room.reveal = {
+    kind: 'trocco', q: room.qIndex, step: room.step, steps: it.steps.length, correct: s.correct, show: s.choices[s.correct],
+    l, r, majority, ok, cleared, derailed: !ok, more: room.run.alive && room.step + 1 < it.steps.length,
+    results: room.run.results.map((x) => ({ ok: x.ok })),
+  };
+  afterReveal(room, 5500);
+}
+
+// ---- ファイブツアーズ(漢字) ----
+function revealKanji(room, it) {
+  const s = it.steps[room.step];
+  const last = room.step === it.steps.length - 1;
+  const run = room.run;
+  const turn = room.players.get(run.turnPid);
+  const a = room.cur.get(run.turnPid);
+  const ok = !!a && s.acc.includes(norm(a.v));
+  const cleared = ok && last;
+  for (const p of room.players.values()) {
+    const mine = !!turn && p.id === turn.id;
+    const pts = (mine && ok ? 100 * it.mult : 0) + (cleared ? 200 * it.mult : 0);
+    p.total += pts;
+    p.last = { q: room.qIndex, ok: mine && ok, pts, answered: mine && !!a };
+  }
+  run.results.push({ ok, name: turn ? turn.name : '' });
+  if (!ok) run.alive = false;
+  room.reveal = {
+    kind: 'kanji', q: room.qIndex, step: room.step, steps: it.steps.length, show: s.show, ok, cleared, derailed: !ok,
+    more: run.alive && room.step + 1 < it.steps.length, given: a ? a.v : null, turnName: turn ? turn.name : '-',
+    results: run.results.map((x) => ({ ok: x.ok, name: x.name })),
+  };
+  afterReveal(room, 5500);
+}
+
+// ---- パーセントバルーン ----
+// みんなの予想の中央値と正解のずれ(％)の数だけ、風船が割れる。ぴったりなら風船が10個増える。
+function revealBalloon(room, it) {
+  const s = it.steps[room.step];
+  const last = room.step === it.steps.length - 1;
+  const run = room.run;
+  const before = run.balloons;
+  const guesses = [];
+  for (const [pid, a] of room.cur) {
+    const p = room.players.get(pid);
+    if (p) guesses.push({ id: pid, name: p.name, v: a.v, err: Math.abs(a.v - s.value) });
+  }
+  const sorted = guesses.map((g) => g.v).sort((x, y) => x - y);
+  let median = null;
+  if (sorted.length) {
+    const m = sorted.length >> 1;
+    median = sorted.length % 2 ? sorted[m] : Math.round((sorted[m - 1] + sorted[m]) / 2);
+  }
+  const err = median === null ? 30 : Math.abs(median - s.value);
+  const exact = median !== null && err === 0;
+  const popped = Math.min(before, err);
+  const after = before - popped + (exact ? 10 : 0);
+  run.balloons = after;
+  if (after <= 0) run.alive = false;
+  const cleared = last && after > 0;
+  for (const p of room.players.values()) {
+    const g = guesses.find((x) => x.id === p.id);
+    let pts = 0;
+    if (g) pts = Math.round((Math.max(0, 500 - 25 * g.err) + (g.err === 0 ? 300 : 0)) * it.mult);
+    if (cleared) pts += Math.min(300, after * 3) * it.mult;
+    p.total += pts;
+    p.last = { q: room.qIndex, ok: !!g && g.err <= 5, pts, answered: !!g };
+  }
+  run.results.push({ popped, after });
+  guesses.sort((x, y) => x.err - y.err);
+  room.reveal = {
+    kind: 'balloon', q: room.qIndex, step: room.step, steps: it.steps.length, truth: s.value, show: s.value + '%',
+    median, err, exact, popped, before, after, cleared, derailed: after <= 0,
+    more: run.alive && room.step + 1 < it.steps.length,
+    guesses: guesses.slice(0, 8).map((g) => ({ name: g.name, v: g.v, err: g.err })),
+  };
+  afterReveal(room, 6500);
+}
+
+// ---- CPU(デモプレイや、ひとりでの動作確認用) ----
+function scheduleBots(room) {
+  const it = curItem(room);
+  if (it.type === 'bomber') return botTurn(room);
+  if (it.type === 'kanji') return botKanji(room);
+  const limit = it.limitSec * 1000;
+  for (const bot of room.players.values()) {
+    if (!bot.bot) continue;
+    const delay = Math.min(limit * 0.85, 1500 + Math.random() * Math.min(limit * 0.6, 7000));
+    room.botTimers.push(setTimeout(() => {
+      if (room.phase !== 'question' || room.cur.has(bot.id)) return;
+      const good = Math.random() < bot.skill;
+      let v;
+      if (it.type === 'choice') v = good ? it.correct : pick(it.choices.map((c, k) => k).filter((k) => k !== it.correct));
+      else if (it.type === 'trocco') { const c = it.steps[room.step].correct; v = good ? c : 1 - c; }
+      else if (it.type === 'balloon') {
+        const spread = 40 * (1.25 - bot.skill);
+        v = Math.max(0, Math.min(100, Math.round(it.steps[room.step].value + (Math.random() + Math.random() - 1) * spread)));
+      }
+      else v = good ? it.show : '？？？';
+      room.cur.set(bot.id, { v, ms: delay });
+      broadcast(room);
+      maybeEarlyReveal(room);
+    }, delay));
+  }
+}
+
+function botTurn(room) {
+  if (room.phase !== 'question') return;
+  const it = curItem(room);
+  if (it.type !== 'bomber') return;
+  const b = room.bomber;
+  const bot = room.players.get(b.turnPid);
+  if (!bot || !bot.bot) return;
+  room.botTimers.push(setTimeout(() => {
+    if (room.phase !== 'question' || room.bomber !== b || b.turnPid !== bot.id) return;
+    const unused = it.answers.filter((a, k) => !b.found.some((f) => f.idx === k));
+    const good = unused.length && Math.random() < bot.skill;
+    const r = bomberTry(room, bot, good ? pick(unused).show : '？？？');
+    if (r === 'ng') botTurn(room);
+  }, 1400 + Math.random() * 2200));
+}
+
+function botKanji(room) {
+  if (room.phase !== 'question') return;
+  const it = curItem(room);
+  if (it.type !== 'kanji') return;
+  const run = room.run;
+  const bot = room.players.get(run.turnPid);
+  if (!bot || !bot.bot) return;
+  const s = it.steps[room.step];
+  room.botTimers.push(setTimeout(() => {
+    if (room.phase !== 'question' || room.cur.has(bot.id) || run.turnPid !== bot.id) return;
+    room.cur.set(bot.id, { v: Math.random() < bot.skill + 0.15 ? s.show : '？？？', ms: 0 });
+    broadcast(room);
+    maybeEarlyReveal(room);
+  }, 2000 + Math.random() * Math.min(it.limitSec * 500, 5000)));
 }
 
 function maybeEarlyReveal(room) {
   if (room.phase !== 'question') return;
+  const it = curItem(room);
+  if (it.type === 'bomber') return;
+  if (it.type === 'kanji') { if (room.cur.has(room.run.turnPid)) reveal(room); return; }
   const online = connectedPlayers(room);
-  const ans = room.answers.get(room.qIndex);
-  if (online.length && ans && online.every((p) => ans.has(p.id))) reveal(room);
+  if (online.length && online.every((p) => room.cur.has(p.id))) reveal(room);
 }
 
 function closeRoom(room) {
-  clearTimeout(room.timer);
+  clearTimers(room);
   for (const c of room.clients) {
     try { c.res.write('event: closed\ndata: {}\n\n'); c.res.end(); } catch (e) { /* noop */ }
   }
   rooms.delete(room.code);
+}
+
+// ---- ランダム問題生成 ----
+const shuffle = (a) => {
+  const r = a.slice();
+  for (let i = r.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [r[i], r[j]] = [r[j], r[i]];
+  }
+  return r;
+};
+const rint = (lo, hi) => lo + Math.floor(Math.random() * (hi - lo + 1));
+
+// [問題, 正解, 誤答, 誤答, 誤答]
+const BANK_CHOICE = [
+  ['太陽系でいちばん大きい惑星は？', '木星', '土星', '天王星', '海王星'],
+  ['日本でいちばん面積が大きい都道府県は？', '北海道', '岩手県', '長野県', '福島県'],
+  ['日本でいちばん人口が多い都道府県は？', '東京都', '神奈川県', '大阪府', '愛知県'],
+  ['水が1気圧で沸騰するのは何℃？', '100℃', '90℃', '110℃', '120℃'],
+  ['植物が光合成で吸収する気体は？', '二酸化炭素', '酸素', '窒素', '水素'],
+  ['オリンピックのシンボルマークの輪はいくつ？', '5つ', '4つ', '6つ', '7つ'],
+  ['「吾輩は猫である」の作者は？', '夏目漱石', '森鷗外', '芥川龍之介', '太宰治'],
+  ['1年でいちばん昼が長い日は？', '夏至', '冬至', '春分', '秋分'],
+  ['将棋で、1人が持つ駒のうちいちばん数が多いのは？', '歩', '香車', '桂馬', '金将'],
+  ['1ダースはいくつ？', '12個', '10個', '20個', '24個'],
+  ['ピアノの鍵盤は全部でいくつ？', '88', '76', '92', '100'],
+  ['日本の国会は何院制？', '二院制', '一院制', '三院制', '四院制'],
+  ['地球でいちばん大きい海は？', '太平洋', '大西洋', 'インド洋', '北極海'],
+  ['サッカーのワールドカップは何年ごとに開かれる？', '4年', '2年', '3年', '5年'],
+  ['世界でいちばん高い山は？', 'エベレスト', 'K2', '富士山', 'キリマンジャロ'],
+  ['光の三原色に含まれない色は？', '黄', '赤', '緑', '青'],
+  ['日本でいちばん長い川は？', '信濃川', '利根川', '石狩川', '北上川'],
+  ['日本でいちばん広い湖は？', '琵琶湖', '霞ヶ浦', '浜名湖', '猪苗代湖'],
+  ['太陽系でいちばん小さい惑星は？', '水星', '火星', '金星', '海王星'],
+  ['「秋刀魚」の読み方は？', 'さんま', 'いわし', 'さば', 'あじ'],
+];
+// [問題, 正解(別解は/区切り)]
+const BANK_TEXT = [
+  ['1週間は何日？（数字で）', '7/7日/七日'],
+  ['日本でいちばん高い山は？', '富士山/ふじさん/富士'],
+  ['水の化学式は？（英字と数字で）', 'H2O'],
+  ['日本の通貨の単位は？', '円/えん'],
+  ['日本でいちばん小さい都道府県は？', '香川県/香川/かがわ'],
+  ['虹は何色？（数字で）', '7/7色/七色'],
+  ['地球は太陽系の第何惑星？（数字で）', '3/第3惑星/三'],
+  ['四季のうち、いちばん寒い季節は？', '冬/ふゆ'],
+  ['サッカーの1チームの試合中の人数は？（数字で）', '11/11人/十一人'],
+  ['1年は何か月？（数字で）', '12/12か月/12ヶ月/十二'],
+];
+function rndCalc() {
+  const t = rint(0, 3);
+  let a;
+  let b;
+  let ans;
+  let sym;
+  if (t === 0) { a = rint(11, 89); b = rint(11, 89); ans = a + b; sym = '+'; }
+  else if (t === 1) { a = rint(30, 99); b = rint(11, a - 1); ans = a - b; sym = '−'; }
+  else if (t === 2) { a = rint(2, 12); b = rint(3, 12); ans = a * b; sym = '×'; }
+  else { b = rint(2, 12); ans = rint(2, 12); a = b * ans; sym = '÷'; }
+  return { type: 'text', text: `${a} ${sym} ${b} = ？（数字で）`, answers: String(ans), limit: 15, mult: 1 };
+}
+// [お題, 必要数, 答えの一覧]
+const BANK_BOMBER = [
+  ['虹の色を答えよ', 5, B_RAINBOW.answers],
+  ['十二支の動物を答えよ', 6, B_ETO.answers],
+  ['「県」がつかない都道府県を答えよ', 3, '東京都/東京\n大阪府/大阪\n京都府/京都\n北海道'],
+  ['四国の県を答えよ', 3, '徳島県/徳島/とくしま\n香川県/香川/かがわ\n愛媛県/愛媛/えひめ\n高知県/高知/こうち'],
+  ['太陽系の惑星を答えよ', 5, '水星/すいせい\n金星/きんせい\n地球/ちきゅう\n火星/かせい\n木星/もくせい\n土星/どせい\n天王星/てんのうせい\n海王星/かいおうせい'],
+  ['七大陸の名前を答えよ', 5, 'アジア\nアフリカ\nヨーロッパ/欧州\n北アメリカ/北米\n南アメリカ/南米\nオセアニア/オーストラリア\n南極'],
+  ['春の七草を答えよ', 4, 'せり/芹\nなずな/薺/ぺんぺん草\nごぎょう/御形/母子草\nはこべら/はこべ/繁縷\nほとけのざ/仏の座\nすずな/菘/かぶ/蕪\nすずしろ/蘿蔔/だいこん/大根'],
+  ['野菜の名前を答えよ', 7, 'トマト\nきゅうり/キュウリ\nなす/ナス/茄子\nピーマン\nにんじん/人参\nたまねぎ/玉ねぎ/玉葱\nじゃがいも/ジャガイモ\nキャベツ\nレタス\nほうれん草/ほうれんそう\nだいこん/大根\nかぼちゃ/南瓜\nごぼう/牛蒡\nブロッコリー\nねぎ/ネギ/長ねぎ\nはくさい/白菜\nさつまいも/サツマイモ\nれんこん/蓮根\nとうもろこし/トウモロコシ\nおくら/オクラ\nセロリ\nアスパラガス/アスパラ\nゴーヤ/にがうり'],
+];
+// [種類, 表記, 読み/別解]  read=読み問題、write=書き取り問題(表記が正解、読みが出題)
+const BANK_KANJI = [
+  ['read', '憂鬱', 'ゆううつ'], ['read', '躊躇', 'ちゅうちょ'], ['read', '漸く', 'ようやく'], ['read', '蔑ろ', 'ないがしろ'],
+  ['read', '反故', 'ほご/ほぐ'], ['read', '曖昧', 'あいまい'], ['read', '顰蹙', 'ひんしゅく'], ['read', '老舗', 'しにせ'],
+  ['read', '凡例', 'はんれい'], ['read', '脆い', 'もろい'], ['read', '雰囲気', 'ふんいき'], ['read', '相殺', 'そうさい'],
+  ['read', '十八番', 'おはこ/じゅうはちばん'], ['read', '怯む', 'ひるむ'], ['read', '流石', 'さすが'], ['read', '土産', 'みやげ'],
+  ['read', '贅沢', 'ぜいたく'], ['read', '破綻', 'はたん'], ['read', '漏洩', 'ろうえい/ろうせつ'], ['read', '発酵', 'はっこう'],
+  ['write', 'かんぺき', '完璧'], ['write', 'ぎせい', '犠牲'], ['write', 'れいぞうこ', '冷蔵庫'], ['write', 'かいてき', '快適'],
+  ['write', 'ばくはつ', '爆発'], ['write', 'きょうりゅう', '恐竜'], ['write', 'ぼうけん', '冒険'], ['write', 'ゆうれい', '幽霊'],
+  ['write', 'せんたく', '洗濯'], ['write', 'あいさつ', '挨拶'], ['write', 'ごうかく', '合格'], ['write', 'ひみつ', '秘密'],
+];
+// [問題, 正解(％)]
+const BANK_BALLOON = [
+  ['日本人のうち、血液型がA型の人の割合は？', 38],
+  ['日本人のうち、血液型がO型の人の割合は？', 31],
+  ['日本人のうち、血液型がB型の人の割合は？', 22],
+  ['日本の国土のうち、森林が占める割合は？', 67],
+  ['地球の表面のうち、海が占める割合は？', 71],
+  ['空気に含まれる酸素の割合は？', 21],
+  ['空気に含まれる窒素の割合は？', 78],
+  ['日本の人口のうち、東京都に住んでいる人の割合は？', 11],
+  ['成人男性の体に占める水分の割合は？', 60],
+  ['日本の人口のうち、65歳以上の人の割合は？', 29],
+  ['日本の国土面積のうち、北海道が占める割合は？', 22],
+];
+// [問題, 左, 右, 正解(0=左 1=右)]
+const BANK_TROCCO = [
+  ['日本でいちばん長い川は？', '信濃川', '利根川', 0],
+  ['1円玉の重さは？', '1g', '2g', 0],
+  ['高いのはどっち？', '東京タワー', '東京スカイツリー', 1],
+  ['サッカーで、試合中にピッチにいる1チームの人数は？', '11人', '12人', 0],
+  ['日本の国鳥は？', 'キジ', 'ツル', 0],
+  ['日本でいちばん広い湖は？', '琵琶湖', '霞ヶ浦', 0],
+  ['地球に近いのはどっち？', '月', '火星', 0],
+  ['速いのはどっち？', '光', '音', 0],
+  ['野球で、守備につく1チームの人数は？', '9人', '10人', 0],
+  ['日本で2番目に高い山は？', '北岳', '槍ヶ岳', 0],
+  ['うるう年の2月は何日まである？', '28日', '29日', 1],
+  ['太陽系でいちばん小さい惑星は？', '水星', '火星', 0],
+  ['チェスで、1人が持つ駒の数は？', '16個', '12個', 0],
+  ['ピアノの鍵盤で、数が多いのは？', '白鍵', '黒鍵', 0],
+  ['現存する鳥でいちばん大きいのは？', 'ダチョウ', 'ペンギン', 0],
+  ['穴があいているのは？', '50円玉', '100円玉', 0],
+  ['日の出が早いのは？', '東京', '大阪', 0],
+  ['面積が広いのは？', '北海道', '九州', 0],
+];
+
+function randomItems(type, n) {
+  n = Math.max(1, Math.min(10, Math.floor(+n) || 1));
+  switch (type) {
+    case 'choice':
+      return shuffle(BANK_CHOICE).slice(0, n).map(([text, ok, ...ng]) => {
+        const choices = shuffle([ok, ...ng]);
+        return { type: 'choice', text, choices, correct: choices.indexOf(ok), limit: 20, mult: 1 };
+      });
+    case 'text': {
+      const fromBank = shuffle(BANK_TEXT).slice(0, Math.ceil(n / 2)).map(([text, answers]) => ({ type: 'text', text, answers, limit: 20, mult: 1 }));
+      const calcs = Array.from({ length: n - fromBank.length }, rndCalc);
+      return shuffle([...fromBank, ...calcs]);
+    }
+    case 'bomber':
+      return shuffle(BANK_BOMBER).slice(0, n).map(([text, need, answers]) => ({ type: 'bomber', text, need, answers, limit: 30, mult: 1 }));
+    case 'trocco':
+      return [{
+        type: 'trocco', text: 'トロッコアドベンチャー', limit: 10, mult: 1,
+        steps: shuffle(BANK_TROCCO).slice(0, 5).map(([text, left, right, correct]) => (Math.random() < 0.5
+          ? { text, left, right, correct }
+          : { text, left: right, right: left, correct: 1 - correct })),
+      }];
+    case 'kanji':
+      return [{
+        type: 'kanji', text: 'ファイブツアーズ', limit: 15, mult: 1,
+        steps: shuffle(BANK_KANJI).slice(0, 5).map(([kind, a, b]) => (kind === 'read'
+          ? { text: `「${a}」の読みは？`, answers: b }
+          : { text: `漢字で書け：「${a}」`, answers: b })),
+      }];
+    case 'balloon':
+      return [{
+        type: 'balloon', text: 'パーセントバルーン', limit: 20, mult: 1,
+        steps: shuffle(BANK_BALLOON).slice(0, 5).map(([text, value]) => ({ text, value })),
+      }];
+    default:
+      throw err('不明な種類です');
+  }
+}
+
+// ---- AIで問題を作る(任意機能) ----
+// 環境変数 ANTHROPIC_API_KEY を設定したときだけ有効になります。モデルは ANTHROPIC_MODEL で変更できます。
+const AI_FORMATS = {
+  choice: '{"type":"choice","text":"問題文","choices":["A","B","C","D"],"correct":0,"limit":20}  (correctは正解の添字0〜3)',
+  text: '{"type":"text","text":"問題文","answers":"正解/別解/別解","limit":20}',
+  bomber: '{"type":"bomber","text":"お題（答えが8個以上あるもの）","need":5,"limit":30,"answers":"答え1/別解\\n答え2/別解\\n..."}  (answersは1行に1つの答え。別解は/区切り。10個以上)',
+  trocco: '{"type":"trocco","text":"トロッコアドベンチャー","limit":10,"steps":[{"text":"二択の問題文","left":"左","right":"右","correct":0}]}  (stepsは5問。correctは0=左,1=右。正解の位置はばらけさせる)',
+  kanji: '{"type":"kanji","text":"ファイブツアーズ","limit":15,"steps":[{"text":"「憂鬱」の読みは？","answers":"ゆううつ"}]}  (stepsは5問。読みと書き取りを混ぜる)',
+  balloon: '{"type":"balloon","text":"パーセントバルーン","limit":20,"steps":[{"text":"○○の割合は？","value":38}]}  (stepsは5問。valueは0〜100の整数。公的統計など確かな数値のみ)',
+};
+async function aiGenerate(type, topic, n) {
+  const key = process.env.ANTHROPIC_API_KEY;
+  if (!key) throw err('AIでの問題作成は設定されていません', 503);
+  if (!AI_FORMATS[type]) throw err('不明な種類です');
+  const count = ['choice', 'text', 'bomber'].includes(type) ? Math.max(1, Math.min(8, Math.floor(+n) || 3)) : 1;
+  const prompt = `クイズ番組風のゲーム用の問題をJSONで作ってください。\n`
+    + `ジャンル・テーマ: ${clean(topic, 60) || '指定なし（幅広く）'}\n`
+    + `種類: ${type}\n件数: ${count}\n`
+    + `出力は次の形式のオブジェクトを要素とするJSON配列のみ。説明文やコードブロックは付けないこと。\n${AI_FORMATS[type]}\n`
+    + '事実として正確で、答えが一意に決まる問題だけを作ること。';
+  let r;
+  try {
+    r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5', max_tokens: 3000, messages: [{ role: 'user', content: prompt }] }),
+    });
+  } catch (e) { throw err('AIに接続できませんでした', 502); }
+  if (!r.ok) throw err('AIの呼び出しに失敗しました', 502);
+  const j = await r.json();
+  const text = (j.content || []).map((c) => c.text || '').join('');
+  const m = text.match(/\[[\s\S]*\]/);
+  let items;
+  try { items = JSON.parse(m ? m[0] : text); } catch (e) { throw err('AIの返答を読み取れませんでした。もう一度お試しください', 502); }
+  if (!Array.isArray(items) || !items.length) throw err('AIの返答を読み取れませんでした。もう一度お試しください', 502);
+  items = items.slice(0, count).map((x) => ({ ...x, type }));
+  try { sanitizeQuiz({ questions: items }); } catch (e) { throw err('AIが作った問題に不備がありました。もう一度お試しください', 502); }
+  return items;
 }
 
 // =====================================================================
@@ -382,6 +1021,91 @@ button.ch:active { transform: scale(.985); }
 #toast { position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom, 0px)); transform: translate(-50%, 20px); background: #fff; color: #10173d; font-weight: 900; padding: 10px 18px; border-radius: 999px; opacity: 0; pointer-events: none; transition: .2s; max-width: calc(100% - 32px); text-align: center; z-index: 50; }
 #toast.on { opacity: 1; transform: translate(-50%, 0); }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* ---- ステージ共通 ---- */
+.badge.stage { background: var(--panel2); border: 1px solid var(--gold); color: var(--gold); }
+.badge.stage small { color: var(--ink); font-weight: 500; }
+.cpu { font-size: .68rem; background: var(--c3); color: #fff; border-radius: 6px; padding: 0 6px; margin-left: 6px; vertical-align: middle; }
+.goldtxt { color: var(--gold); font-family: var(--disp); font-weight: 400; font-size: 1.3em; }
+.boom { text-align: center; font-family: var(--disp); font-size: clamp(3rem, 16vw, 6rem); line-height: 1.1; animation: pop .4s; }
+.boom.sm { font-size: clamp(1.3rem, 5.5vw, 2rem); }
+.boom.bad { color: var(--ng); } .boom.good { color: var(--gold); }
+.turn { text-align: center; font-weight: 700; }
+.turn b { color: var(--gold); font-size: 1.15em; }
+.myturn { text-align: center; background: var(--gold); color: var(--gold-ink); font-weight: 900; border-radius: 10px; padding: 8px; font-size: 1.1rem; }
+.ch.dim, .side.dim { opacity: .35; }
+.side.pick { outline: 4px solid #fff; outline-offset: 2px; }
+
+/* ---- ファイブボンバー ---- */
+.bombrow { display: flex; align-items: center; gap: 14px; }
+.bombrow .qtext { flex: 1; min-width: 0; }
+.bombwrap { flex: 0 0 auto; width: 84px; }
+.bomb { width: 100%; height: auto; display: block; }
+.bomb .spark { transform-box: fill-box; transform-origin: center; animation: spark .4s steps(2) infinite; }
+@keyframes spark { 50% { transform: scale(1.5); opacity: .6; } }
+.bombwrap.low { animation: shake .25s infinite; }
+.bombwrap.low .spark { fill: var(--ng); }
+@keyframes shake { 25% { transform: translateX(-3px) rotate(-3deg); } 75% { transform: translateX(3px) rotate(3deg); } }
+.slots { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px; }
+.slot { min-height: 62px; border: 2px dashed var(--line); border-radius: 10px; display: grid; place-items: center; text-align: center; padding: 6px; color: var(--mute); font-family: var(--disp); min-width: 0; }
+.slot.on { border: 2px solid var(--gold); background: var(--panel2); color: var(--ink); animation: pop .3s; font-family: var(--body); }
+.slot b { display: block; font-weight: 900; overflow-wrap: anywhere; }
+.slot small { display: block; color: var(--gold); font-size: .75rem; }
+.wrongs { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.wrongs li { background: rgba(255, 90, 110, .15); border: 1px solid var(--ng); border-radius: 999px; padding: 2px 12px; font-size: .9rem; overflow-wrap: anywhere; }
+.missed { display: flex; flex-wrap: wrap; gap: 6px; }
+.missed span { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 2px 10px; }
+
+/* ---- トロッコアドベンチャー ---- */
+.track { width: 100%; height: auto; display: block; }
+.cart { transform: translateX(var(--to)); animation: roll .9s ease-out both; }
+@keyframes roll { from { transform: translateX(var(--from)); } to { transform: translateX(var(--to)); } }
+.derail .body { animation: fall .9s .9s ease-in both; transform-box: fill-box; transform-origin: center; }
+@keyframes fall { to { transform: translateY(46px) rotate(38deg); opacity: .15; } }
+.duel { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.side { border-radius: 12px; padding: 14px; background: var(--cc); color: #fff; font-weight: 900; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow-wrap: anywhere; border: 0; font: inherit; font-weight: 900; text-align: left; }
+.side .lab { font-size: 1.1rem; }
+.side .cnt { font-family: var(--disp); font-size: 2rem; font-weight: 400; }
+.side .vbar { display: block; height: 10px; background: rgba(0, 0, 0, .3); border-radius: 99px; overflow: hidden; }
+.side .vbar i { display: block; height: 100%; background: #fff; width: 0; transition: width .25s; }
+.side.right { outline: 4px solid var(--ok); outline-offset: 2px; }
+button.side { cursor: pointer; min-height: 120px; }
+button.side:active { transform: scale(.985); }
+.timeup .side.live { opacity: .4; pointer-events: none; }
+
+/* ---- ファイブツアーズ(漢字) ---- */
+.dots { list-style: none; margin: 0; padding: 0; display: flex; gap: 8px; justify-content: center; }
+.dots li { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; border: 2px solid var(--line); font-family: var(--disp); color: var(--mute); }
+.dots li.ok { background: var(--ok); border-color: var(--ok); color: #04210f; }
+.dots li.ng { background: var(--ng); border-color: var(--ng); color: #fff; }
+
+/* ---- パーセントバルーン ---- */
+.balloons { display: grid; grid-template-columns: repeat(10, 1fr); gap: 5px; max-width: 420px; margin: 0 auto; width: 100%; }
+.bl { display: block; aspect-ratio: 4 / 5; border-radius: 50% 50% 46% 46%; background: var(--cc); }
+.bl.b0 { --cc: var(--c0); } .bl.b1 { --cc: var(--c1); } .bl.b2 { --cc: var(--c2); } .bl.b3 { --cc: var(--c3); }
+.bl.off { opacity: .08; }
+.bl.pop { animation: burst .7s var(--d) ease-in both; }
+@keyframes burst { 0% { transform: scale(1); opacity: 1; } 35% { transform: scale(1.5); opacity: .9; } 100% { transform: scale(.2); opacity: .08; } }
+.bl.new { animation: pop .5s var(--d) both; }
+.guess { display: flex; flex-direction: column; gap: 12px; }
+.gnum { display: flex; align-items: baseline; justify-content: center; gap: 8px; }
+.gnum input[type=number] { width: 6.5ch; text-align: center; font-family: var(--disp); font-size: 2.6rem; padding: 6px; }
+.gnum span { font-family: var(--disp); font-size: 1.8rem; }
+input[type=number] { width: 100%; font: inherit; color: var(--ink); background: #091342; border: 2px solid var(--line); border-radius: 10px; padding: 11px 12px; }
+.balloons.mini { grid-template-columns: repeat(20, 1fr); gap: 3px; max-width: 360px; }
+input[type=range] { width: 100%; accent-color: var(--gold); height: 36px; }
+.timeup .guess.live { opacity: .4; pointer-events: none; }
+
+/* ---- 作問(新ステージ) ---- */
+.steps { display: flex; flex-direction: column; gap: 10px; }
+.step { border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.step .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.step .top .btn { padding: 6px 12px; }
+.step .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.step .pair label { display: flex; align-items: center; gap: 6px; color: var(--ink); min-width: 0; }
+label.inline { display: flex; align-items: center; gap: 8px; color: var(--ink); }
+label.inline input { width: 7ch; }
+.row > select { flex: 1 1 200px; }
 `;
 
 // ブラウザ側のコード。関数のまま書いておき、配信時に文字列化して送る(サーバー側では実行されない)。
@@ -406,10 +1130,12 @@ function clientMain() {
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.remove('on'), 3200);
   }
-  async function api(path, body) {
+  async function api(path, body, method) {
     let r;
     try {
-      r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+      r = await fetch(path, method === 'GET'
+        ? undefined
+        : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
     } catch (e) { throw new Error('通信できません。電波状況を確認してください'); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || '通信エラーが発生しました');
@@ -425,29 +1151,44 @@ function clientMain() {
     quizzes: ls.get('ql-quizzes') || [], draft: null, editRev: 0, delArm: null, lastKey: '',
   };
   const LETTERS = 'ABCD';
+  const TYPE_LABEL = { choice: '4択', text: '入力', bomber: 'ファイブボンバー', trocco: 'トロッコアドベンチャー', kanji: 'ファイブツアーズ（漢字）', balloon: 'パーセントバルーン' };
+  const LIMITS = { choice: [10, 15, 20, 30, 60], text: [10, 15, 20, 30, 60], bomber: [20, 30, 45, 60, 90], trocco: [5, 8, 10, 15, 20], kanji: [10, 15, 20, 30], balloon: [15, 20, 30, 45] };
+  const STEPPED = ['trocco', 'kanji', 'balloon'];
 
   // ---------- 問題セット ----------
-  const newQ = (type) => ({ id: rid(), type: type || 'choice', text: '', choices: ['', '', '', ''], correct: 0, answers: '', limit: 20, mult: 1 });
-  function sample() {
-    return {
-      id: 'z' + rid(), title: 'サンプル：常識チェック', updatedAt: Date.now(),
-      questions: [
-        { ...newQ('choice'), text: '日本でいちばん高い山はどれ？', choices: ['富士山', '北岳', '穂高岳', '御嶽山'], correct: 0, limit: 15 },
-        { ...newQ('choice'), text: '「秋刀魚」の読み方は？', choices: ['さんま', 'いわし', 'さば', 'あじ'], correct: 0, limit: 15 },
-        { ...newQ('choice'), text: '面積がいちばん小さい都道府県は？', choices: ['香川県', '大阪府', '東京都', '沖縄県'], correct: 0, limit: 20 },
-        { ...newQ('text'), text: 'うるう年ではない年は、1年が何日？（数字で）', answers: '365/365日', limit: 20 },
-        { ...newQ('text'), text: '【ボーナス×2】お笑いトリオ「ネプチューン」は何人組？（数字で）', answers: '3/3人/三人/さん', limit: 30, mult: 2 },
-      ],
-    };
+  const newStep = (type) => (type === 'kanji' ? { text: '', answers: '' } : type === 'balloon' ? { text: '', value: '' } : { text: '', left: '', right: '', correct: 0 });
+  function newQ(type) {
+    const q = { id: rid(), type: type || 'choice', text: '', choices: ['', '', '', ''], correct: 0, answers: '', limit: 20, mult: 1, need: 5, steps: [] };
+    if (type === 'bomber') q.limit = 30;
+    if (type === 'trocco') { q.limit = 10; q.text = 'トロッコアドベンチャー'; q.steps = [newStep('trocco'), newStep('trocco'), newStep('trocco')]; }
+    if (type === 'kanji') { q.limit = 15; q.text = 'ファイブツアーズ'; q.steps = Array.from({ length: 5 }, () => newStep('kanji')); }
+    if (type === 'balloon') { q.limit = 20; q.text = 'パーセントバルーン'; q.steps = Array.from({ length: 5 }, () => newStep('balloon')); }
+    return q;
   }
   function saveQuizzes() { ls.set('ql-quizzes', S.quizzes); }
   function validate(q) {
     const e = [];
-    if (!q.questions.length) e.push('問題を1つ以上追加してください');
+    if (!q.questions.length) e.push('ステージを1つ以上追加してください');
     q.questions.forEach((x, i) => {
       const n = 'Q' + (i + 1) + '：';
-      if (!x.text.trim()) e.push(n + '問題文が空です');
-      if (x.type === 'choice') {
+      if (x.type === 'trocco') {
+        if (!x.steps.length) e.push(n + '二択問題を1つ以上追加してください');
+        x.steps.forEach((s, k) => { if (!s.text.trim() || !s.left.trim() || !s.right.trim()) e.push(`${n}${k + 1}問目の問題文と選択肢を入力してください`); });
+        return;
+      }
+      if (x.type === 'kanji' || x.type === 'balloon') {
+        if (!x.steps.length) e.push(n + '問題を1つ以上追加してください');
+        x.steps.forEach((s, k) => {
+          const bad = x.type === 'kanji' ? !s.answers.split(/[\/／\n]/).some((t) => t.trim()) : (String(s.value).trim() === '' || !(+s.value >= 0 && +s.value <= 100));
+          if (!s.text.trim() || bad) e.push(`${n}${k + 1}問目の問題文と${x.type === 'kanji' ? '正解' : '正解（0〜100）'}を入力してください`);
+        });
+        return;
+      }
+      if (!x.text.trim()) e.push(n + (x.type === 'bomber' ? 'お題が空です' : '問題文が空です'));
+      if (x.type === 'bomber') {
+        const lines = x.answers.split('\n').filter((l) => l.split(/[\/／]/).some((s) => s.trim()));
+        if (lines.length < 3) e.push(n + '答えを3つ以上入力してください（1行に1つ）');
+      } else if (x.type === 'choice') {
         if (x.choices.filter((c) => c.trim()).length < 2) e.push(n + '選択肢を2つ以上入力してください');
         else if (!(x.choices[x.correct] || '').trim()) e.push(n + '正解に選んだ選択肢が空です');
       } else if (!x.answers.split(/[\/／\n]/).some((s) => s.trim())) e.push(n + '正解を入力してください');
@@ -455,11 +1196,22 @@ function clientMain() {
     return e;
   }
 
-  // ---------- 画面 ----------
+  // ---------- 画面: ホーム・作問 ----------
   function vHome() {
     const rp = ls.get('ql-player');
     const rh = ls.get('ql-host');
     return `<header class="brand"><div class="logo">クイズ<span>リーグ</span></div><p class="sub">みんなで解いて、ランキングで勝負</p></header>
+<section class="panel"><h2>ひとりで試す（デモプレイ）</h2>
+  <p class="mute">CPUと一緒に、準備なしですぐ遊べます。</p>
+  <div class="row">
+    <button class="btn" data-act="demo" data-g="quiz">クイズ</button>
+    <button class="btn" data-act="demo" data-g="bomber">ファイブボンバー</button>
+    <button class="btn" data-act="demo" data-g="trocco">トロッコ アドベンチャー</button>
+    <button class="btn" data-act="demo" data-g="kanji">ファイブツアーズ（漢字）</button>
+    <button class="btn" data-act="demo" data-g="balloon">パーセントバルーン</button>
+    <button class="btn gold" data-act="demo" data-g="full">フルコース</button>
+  </div>
+</section>
 <section class="panel"><h2>参加する</h2>
   <div><label for="code">ルームコード（4桁）</label><input id="code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" value="${esc(rp ? rp.code : '')}"></div>
   <div><label for="nick">ニックネーム</label><input id="nick" type="text" maxlength="12" autocomplete="nickname" value="${esc(rp ? rp.name : '')}"></div>
@@ -467,14 +1219,14 @@ function clientMain() {
   ${rp ? `<button class="btn" data-act="rejoin">さっきのルーム（${esc(rp.code)}）に戻る</button>` : ''}
 </section>
 <section class="panel"><h2>ホストになる</h2>
-  <p class="mute">問題を作って出題します。画面を大きなモニターやプロジェクターに映すのがおすすめです。</p>
+  <p class="mute">ステージを並べて出題します。画面を大きなモニターやプロジェクターに映すのがおすすめです。</p>
   <button class="btn big" data-act="quizzes">問題を作る・出題する</button>
   ${rh ? `<button class="btn" data-act="resumeHost">ホスト画面に戻る（${esc(rh.code)}）</button>` : ''}
 </section>`;
   }
 
   function vQuizzes() {
-    const list = S.quizzes.map((q) => `<li><div class="t">${esc(q.title)}<small>${q.questions.length}問</small></div>
+    const list = S.quizzes.map((q) => `<li><div class="t">${esc(q.title)}<small>${q.questions.length}ステージ</small></div>
   <button class="btn gold" data-act="hostQuiz" data-id="${esc(q.id)}">出題する</button>
   <button class="btn" data-act="editQuiz" data-id="${esc(q.id)}">編集</button>
   <button class="btn danger" data-act="delQuiz" data-id="${esc(q.id)}">${S.delArm === q.id ? '本当に削除' : '削除'}</button></li>`).join('');
@@ -484,23 +1236,65 @@ ${S.quizzes.length ? `<ul class="qlist">${list}</ul>` : '<div class="panel"><p c
 <p class="hint">問題セットはこの端末のブラウザに保存されます。</p>`;
   }
 
+  const limitSelect = (q, i) => `<label for="l${i}">${q.type === 'trocco' ? '1問あたり' : '制限時間'} <select id="l${i}" data-f="limit" data-qi="${i}">${LIMITS[q.type].map((s) => `<option value="${s}" ${q.limit === s ? 'selected' : ''}>${s}秒</option>`).join('')}</select></label>`;
+  const multBox = (q, i) => `<label for="m${i}"><input id="m${i}" type="checkbox" data-f="mult" data-qi="${i}" ${q.mult > 1 ? 'checked' : ''}>ボーナス（得点×2）</label>`;
+
   function vQuestionEditor(q, i) {
     const n = S.draft.questions.length;
-    const body = q.type === 'choice'
-      ? `<div class="opts">${[0, 1, 2, 3].map((c) => `<div class="opt c${c}"><input type="radio" name="cor${i}" data-f="correct" data-qi="${i}" data-ci="${c}" ${q.correct === c ? 'checked' : ''} aria-label="${LETTERS[c]}を正解にする"><span class="L">${LETTERS[c]}</span><input type="text" data-f="choice" data-qi="${i}" data-ci="${c}" value="${esc(q.choices[c])}" placeholder="選択肢${LETTERS[c]}" maxlength="60" aria-label="選択肢${LETTERS[c]}"></div>`).join('')}</div>
-<p class="hint">左の丸が正解です。空欄の選択肢は出題されません。</p>`
-      : `<div><label for="a${i}">正解（別解は / で区切る）</label><input id="a${i}" type="text" data-f="answers" data-qi="${i}" value="${esc(q.answers)}" placeholder="例：365/365日" maxlength="200"></div>
+    let body;
+    if (q.type === 'choice') {
+      body = `<div><label for="t${i}">問題文</label><textarea id="t${i}" data-f="text" data-qi="${i}" maxlength="200">${esc(q.text)}</textarea></div>
+<div class="opts">${[0, 1, 2, 3].map((c) => `<div class="opt c${c}"><input type="radio" name="cor${i}" data-f="correct" data-qi="${i}" data-ci="${c}" ${q.correct === c ? 'checked' : ''} aria-label="${LETTERS[c]}を正解にする"><span class="L">${LETTERS[c]}</span><input type="text" data-f="choice" data-qi="${i}" data-ci="${c}" value="${esc(q.choices[c])}" placeholder="選択肢${LETTERS[c]}" maxlength="60" aria-label="選択肢${LETTERS[c]}"></div>`).join('')}</div>
+<p class="hint">左の丸が正解です。空欄の選択肢は出題されません。</p>`;
+    } else if (q.type === 'text') {
+      body = `<div><label for="t${i}">問題文</label><textarea id="t${i}" data-f="text" data-qi="${i}" maxlength="200">${esc(q.text)}</textarea></div>
+<div><label for="a${i}">正解（別解は / で区切る）</label><input id="a${i}" type="text" data-f="answers" data-qi="${i}" value="${esc(q.answers)}" placeholder="例：365/365日" maxlength="200"></div>
 <p class="hint">ひらがな・カタカナ、全角・半角、大文字・小文字、空白の違いは同じ扱いになります。</p>`;
+    } else if (q.type === 'bomber') {
+      body = `<p class="hint">答えが5つ以上あるお題を出し、参加者が順番に1つずつ答えます。正解すると次の人へ、時間切れで爆発します。</p>
+<div><label for="t${i}">お題</label><textarea id="t${i}" data-f="text" data-qi="${i}" maxlength="120" placeholder="例：虹の色を答えよ">${esc(q.text)}</textarea></div>
+<div><label for="a${i}">答えの一覧（1行に1つ、別解は / で区切る）</label><textarea id="a${i}" data-f="answers" data-qi="${i}" rows="6" placeholder="赤/あか/レッド&#10;橙/だいだい/オレンジ&#10;黄/きいろ/イエロー">${esc(q.answers)}</textarea></div>
+<div class="meta"><label for="n${i}">クリアに必要な正解数 <select id="n${i}" data-f="need" data-qi="${i}">${[3, 4, 5, 6, 7, 8, 9, 10].map((s) => `<option value="${s}" ${q.need === s ? 'selected' : ''}>${s}個</option>`).join('')}</select></label></div>`;
+    } else if (q.type === 'trocco') {
+      body = `<p class="hint">二択を最大5問。全員で左右どちらかを選び、多数派が正解ならトロッコが進みます。間違えるか同数だと脱線して終了です。</p>
+<div><label for="t${i}">タイトル</label><input id="t${i}" type="text" data-f="text" data-qi="${i}" value="${esc(q.text)}" maxlength="40"></div>
+<div class="steps">${q.steps.map((s, k) => `<div class="step">
+  <div class="top"><span class="qn">${k + 1}問目</span><button class="btn danger" data-act="rmStep" data-qi="${i}" data-si="${k}" ${q.steps.length <= 1 ? 'disabled' : ''}>削除</button></div>
+  <input type="text" data-f="stext" data-qi="${i}" data-si="${k}" value="${esc(s.text)}" placeholder="問題文" maxlength="120" aria-label="${k + 1}問目の問題文">
+  <div class="pair">
+    <label><input type="radio" name="sc${i}_${k}" data-f="scorrect" data-qi="${i}" data-si="${k}" data-ci="0" ${s.correct === 0 ? 'checked' : ''} aria-label="左を正解にする"><input type="text" data-f="sleft" data-qi="${i}" data-si="${k}" value="${esc(s.left)}" placeholder="左の選択肢" maxlength="40" aria-label="左の選択肢"></label>
+    <label><input type="radio" name="sc${i}_${k}" data-f="scorrect" data-qi="${i}" data-si="${k}" data-ci="1" ${s.correct === 1 ? 'checked' : ''} aria-label="右を正解にする"><input type="text" data-f="sright" data-qi="${i}" data-si="${k}" value="${esc(s.right)}" placeholder="右の選択肢" maxlength="40" aria-label="右の選択肢"></label>
+  </div></div>`).join('')}</div>
+<button class="btn" data-act="addStep" data-qi="${i}" ${q.steps.length >= 5 ? 'disabled' : ''}>＋ 二択問題を追加</button>`;
+    } else if (q.type === 'kanji') {
+      body = `<p class="hint">参加者が順番に1問ずつ答えます（読み・書き取りどちらも可）。1問でも間違えるとそこで終了、全問正解でボーナスです。</p>
+<div><label for="t${i}">タイトル</label><input id="t${i}" type="text" data-f="text" data-qi="${i}" value="${esc(q.text)}" maxlength="40"></div>
+<div class="steps">${q.steps.map((s, k) => `<div class="step">
+  <div class="top"><span class="qn">${k + 1}問目</span><button class="btn danger" data-act="rmStep" data-qi="${i}" data-si="${k}" ${q.steps.length <= 1 ? 'disabled' : ''}>削除</button></div>
+  <input type="text" data-f="stext" data-qi="${i}" data-si="${k}" value="${esc(s.text)}" placeholder="例：「憂鬱」の読みは？ ／ 漢字で書け：「かんぺき」" maxlength="120" aria-label="${k + 1}問目の問題文">
+  <input type="text" data-f="sans" data-qi="${i}" data-si="${k}" value="${esc(s.answers)}" placeholder="正解（別解は / で区切る）例：ゆううつ" maxlength="100" aria-label="${k + 1}問目の正解">
+</div>`).join('')}</div>
+<button class="btn" data-act="addStep" data-qi="${i}" ${q.steps.length >= 5 ? 'disabled' : ''}>＋ 問題を追加</button>`;
+    } else {
+      body = `<p class="hint">全員が％を予想します。みんなの予想の中央値が正解からずれた分（1％につき1個）だけ、100個の風船が割れます。ぴったりなら風船が10個増えます。</p>
+<div><label for="t${i}">タイトル</label><input id="t${i}" type="text" data-f="text" data-qi="${i}" value="${esc(q.text)}" maxlength="40"></div>
+<div class="steps">${q.steps.map((s, k) => `<div class="step">
+  <div class="top"><span class="qn">${k + 1}問目</span><button class="btn danger" data-act="rmStep" data-qi="${i}" data-si="${k}" ${q.steps.length <= 1 ? 'disabled' : ''}>削除</button></div>
+  <input type="text" data-f="stext" data-qi="${i}" data-si="${k}" value="${esc(s.text)}" placeholder="例：日本の国土のうち、森林が占める割合は？" maxlength="120" aria-label="${k + 1}問目の問題文">
+  <label class="inline">正解 <input type="number" min="0" max="100" inputmode="numeric" data-f="sval" data-qi="${i}" data-si="${k}" value="${esc(s.value)}" aria-label="${k + 1}問目の正解（％）"> ％</label>
+</div>`).join('')}</div>
+<button class="btn" data-act="addStep" data-qi="${i}" ${q.steps.length >= 5 ? 'disabled' : ''}>＋ 問題を追加</button>`;
+    }
+    const seg = q.type === 'choice' || q.type === 'text'
+      ? `<div class="seg" role="group" aria-label="問題の形式"><button type="button" data-act="setType" data-qi="${i}" data-t="choice" aria-pressed="${q.type === 'choice'}">4択</button><button type="button" data-act="setType" data-qi="${i}" data-t="text" aria-pressed="${q.type === 'text'}">入力</button></div>`
+      : `<span class="chip">${TYPE_LABEL[q.type]}</span>`;
     return `<section class="qcard">
-  <div class="top"><span class="qn">Q${i + 1}</span>
-    <div class="seg" role="group" aria-label="問題の形式"><button type="button" data-act="setType" data-qi="${i}" data-t="choice" aria-pressed="${q.type === 'choice'}">4択</button><button type="button" data-act="setType" data-qi="${i}" data-t="text" aria-pressed="${q.type === 'text'}">入力</button></div>
+  <div class="top"><span class="qn">Q${i + 1}</span>${seg}
     <button class="btn" data-act="up" data-qi="${i}" ${i === 0 ? 'disabled' : ''} aria-label="上へ">↑</button>
     <button class="btn" data-act="down" data-qi="${i}" ${i === n - 1 ? 'disabled' : ''} aria-label="下へ">↓</button>
     <button class="btn danger" data-act="rmq" data-qi="${i}">削除</button></div>
-  <div><label for="t${i}">問題文</label><textarea id="t${i}" data-f="text" data-qi="${i}" maxlength="200">${esc(q.text)}</textarea></div>
   ${body}
-  <div class="meta"><label for="l${i}">制限時間 <select id="l${i}" data-f="limit" data-qi="${i}">${[10, 15, 20, 30, 60].map((s) => `<option value="${s}" ${q.limit === s ? 'selected' : ''}>${s}秒</option>`).join('')}</select></label>
-  <label for="m${i}"><input id="m${i}" type="checkbox" data-f="mult" data-qi="${i}" ${q.mult > 1 ? 'checked' : ''}>ボーナス問題（得点×2）</label></div>
+  <div class="meta">${limitSelect(q, i)}${multBox(q, i)}</div>
 </section>`;
   }
 
@@ -509,14 +1303,28 @@ ${S.quizzes.length ? `<ul class="qlist">${list}</ul>` : '<div class="panel"><p c
     return `<div class="bar"><button class="ghost" data-act="backQuizzes">← 問題セット一覧</button><span class="chip">問題を作る</span></div>
 <section class="panel"><label for="title">セットのタイトル</label><input id="title" type="text" data-f="title" value="${esc(d.title)}" maxlength="40" placeholder="例：忘年会クイズ"></section>
 ${d.questions.map(vQuestionEditor).join('')}
-<div class="row"><button class="btn" data-act="addq" data-t="choice">＋ 4択問題</button><button class="btn" data-act="addq" data-t="text">＋ 入力問題</button></div>
+<section class="panel"><h3>ステージを追加</h3><div class="row">
+  <button class="btn" data-act="addq" data-t="choice">＋ 4択</button>
+  <button class="btn" data-act="addq" data-t="text">＋ 入力</button>
+  <button class="btn" data-act="addq" data-t="bomber">＋ ファイブボンバー</button>
+  <button class="btn" data-act="addq" data-t="trocco">＋ トロッコ</button>
+  <button class="btn" data-act="addq" data-t="kanji">＋ 漢字（ツアーズ）</button>
+  <button class="btn" data-act="addq" data-t="balloon">＋ パーセントバルーン</button></div></section>
+<section class="panel"><h3>ランダムで問題を追加</h3>
+  <p class="hint">用意された問題の中から、毎回ちがう組み合わせで自動で作ります（計算問題は毎回新しく作ります）。</p>
+  <div class="row"><select id="rtype" aria-label="種類">
+    <option value="choice">4択クイズ（3問）</option><option value="text">入力クイズ（計算問題つき・3問）</option><option value="bomber">ファイブボンバー</option>
+    <option value="trocco">トロッコアドベンチャー</option><option value="kanji">ファイブツアーズ（漢字）</option><option value="balloon">パーセントバルーン</option></select>
+  <button class="btn gold" data-act="randomAdd">ランダムで追加</button></div>
+  ${S.ai ? '<div><label for="aitopic">AIで作る（テーマを入力。上で選んだ種類で作ります）</label><input id="aitopic" type="text" maxlength="60" placeholder="例：日本の歴史、理科、スポーツ"></div><button class="btn" data-act="aiAdd">AIで作って追加</button>' : ''}
+</section>
 <div class="row sticky"><button class="btn" data-act="save">保存</button><button class="btn gold" data-act="saveHost">保存して出題する</button></div>`;
   }
 
-  // ---- ゲーム画面の部品 ----
+  // ---------- 画面: ゲームの部品 ----------
   const rankOf = (board, t) => 1 + board.filter((b) => b.total > t).length;
   function lbHTML(board, n, meId) {
-    return `<ol class="lb">${board.slice(0, n).map((p) => `<li class="${p.id === meId ? 'me' : ''}"><span class="rk">${rankOf(board, p.total)}</span><span class="nm">${esc(p.name)}</span><span class="pt">${p.total}点${p.last && p.last.ok ? `<span class="gain">+${p.last.pts}</span>` : ''}</span></li>`).join('')}</ol>`;
+    return `<ol class="lb">${board.slice(0, n).map((p) => `<li class="${p.id === meId ? 'me' : ''}"><span class="rk">${rankOf(board, p.total)}</span><span class="nm">${esc(p.name)}</span><span class="pt">${p.total}点${p.last && p.last.pts > 0 ? `<span class="gain">+${p.last.pts}</span>` : ''}</span></li>`).join('')}</ol>`;
   }
   function podiumHTML(board) {
     const slot = (i, cls) => {
@@ -527,7 +1335,9 @@ ${d.questions.map(vQuestionEditor).join('')}
   }
   function qHead(v, timer) {
     const q = v.question;
-    return `<div class="qhead"><span class="qn">Q${v.qIndex + 1}<small>/${v.total}</small></span>${q.mult > 1 ? `<span class="badge">ボーナス ×${q.mult}</span>` : ''}${timer ? '<span class="tleft" id="tleft"></span>' : ''}</div>`;
+    const lab = q.type === 'choice' || q.type === 'text' ? '' : TYPE_LABEL[q.type];
+    const sub = STEPPED.includes(q.type) ? `<small> ${q.step + 1}/${q.steps}問目</small>` : '';
+    return `<div class="qhead"><span class="qn">Q${v.qIndex + 1}<small>/${v.total}</small></span>${lab ? `<span class="badge stage">${lab}${sub}</span>` : ''}${q.mult > 1 ? `<span class="badge">ボーナス ×${q.mult}</span>` : ''}${timer ? '<span class="tleft" id="tleft"></span>' : ''}</div>`;
   }
   function choicesStatic(q, rightIdx) {
     return `<div class="chs">${q.choices.map((c, i) => `<div class="ch c${i} ${rightIdx !== null && rightIdx !== i ? 'dim' : ''} ${rightIdx === i ? 'right' : ''}"><span class="tag">${LETTERS[i]}</span><span class="lab">${esc(c)}</span></div>`).join('')}</div>`;
@@ -538,10 +1348,95 @@ ${d.questions.map(vQuestionEditor).join('')}
     const max = Math.max(1, ...r.dist);
     return `<div class="dist">${r.dist.map((n, i) => `<div class="d c${i} ${r.correct === i ? 'right' : ''}"><span class="L">${LETTERS[i]}</span><span class="track"><i style="width:${Math.round((n / max) * 100)}%"></i></span><span class="n">${n}</span></div>`).join('')}</div>`;
   }
+  const BOMB_SVG = '<svg class="bomb" viewBox="0 0 120 120" aria-hidden="true"><circle cx="58" cy="72" r="38" fill="#12172e" stroke="#5b6bb5" stroke-width="3"/><circle cx="45" cy="58" r="8" fill="#fff" opacity=".18"/><rect x="50" y="26" width="16" height="12" rx="3" fill="#7b86b6"/><path d="M58 26 C58 14 74 14 80 6" stroke="#c9b27a" fill="none" stroke-width="4"/><circle class="spark" cx="80" cy="6" r="6" fill="#ffc21a"/></svg>';
+  function slotsHTML(q) {
+    return `<div class="slots">${Array.from({ length: q.need }, (_, i) => (q.found[i]
+      ? `<div class="slot on"><span><b>${esc(q.found[i].show)}</b><small>${esc(q.found[i].by)}</small></span></div>`
+      : `<div class="slot">${i + 1}</div>`)).join('')}</div>`;
+  }
+  const wrongsHTML = (q) => (q.wrongs.length ? `<ul class="wrongs" aria-label="おしい回答">${q.wrongs.map((w) => `<li>${esc(w.name)}：${esc(w.text)}</li>`).join('')}</ul>` : '');
+  function trackSVG(n, from, to, derail) {
+    const x = (i) => 40 + (i * 520) / n;
+    let s = `<svg class="track${derail ? ' derail' : ''}" viewBox="0 0 600 130" role="img" aria-label="トロッコの進行">`;
+    s += '<line x1="16" y1="98" x2="584" y2="98" stroke="#8aa0ff" stroke-width="5" stroke-linecap="round"/>';
+    for (let i = 0; i <= n; i++) {
+      s += `<line x1="${x(i)}" y1="98" x2="${x(i)}" y2="112" stroke="#8aa0ff" stroke-width="5"/>`;
+      s += `<circle cx="${x(i)}" cy="120" r="5" fill="${i <= Math.max(from, to) ? '#ffc21a' : '#3a57c9'}"/>`;
+    }
+    s += `<text x="${x(n)}" y="30" text-anchor="middle" fill="#ffc21a" font-size="22" font-weight="900" font-family="sans-serif">GOAL</text>`;
+    s += `<line x1="${x(n)}" y1="36" x2="${x(n)}" y2="96" stroke="#ffc21a" stroke-width="3" stroke-dasharray="5 5"/>`;
+    s += `<g class="cart" style="--from:${x(from)}px;--to:${x(to)}px"><g class="body"><rect x="-28" y="62" width="56" height="28" rx="6" fill="#ffc21a"/><rect x="-28" y="62" width="56" height="7" rx="3" fill="#e59b00"/><circle cx="-15" cy="94" r="8" fill="#12172e" stroke="#fff" stroke-width="2"/><circle cx="15" cy="94" r="8" fill="#12172e" stroke="#fff" stroke-width="2"/></g></g></svg>`;
+    return s;
+  }
+  // 二択の左右パネル。left=青 / right=赤。mode: static(ホスト) | pick(参加者) | result(答え合わせ)
+  function duelHTML(q, mode, extra) {
+    const names = ['左', '右'];
+    const cc = ['c1', 'c0'];
+    return `<div class="duel">${[0, 1].map((i) => {
+      const cnt = mode === 'result' ? [extra.l, extra.r][i] : [q.votes.l, q.votes.r][i];
+      const inner = `<span class="lab">${names[i]}：${esc(q.choices[i])}</span><span class="cnt" id="${i ? 'vr' : 'vl'}">${cnt}</span><span class="vbar"><i id="${i ? 'br' : 'bl'}"></i></span>`;
+      if (mode === 'pick') return `<button class="side live ${cc[i]}" data-act="pick" data-i="${i}">${inner}</button>`;
+      const cls = mode === 'result' ? (extra.correct === i ? 'right' : 'dim') : extra && extra.mine === i ? 'pick' : extra && extra.mine !== null && extra.mine !== undefined ? 'dim' : '';
+      return `<div class="side ${cc[i]} ${cls}">${inner}</div>`;
+    }).join('')}</div>`;
+  }
+  function balloonsHTML(before, after, mini) {
+    const N = Math.max(100, before, after);
+    let h = '';
+    for (let i = 0; i < N; i++) {
+      const st = i < Math.min(before, after) ? 'on' : i < before ? 'pop' : i < after ? 'new' : 'off';
+      h += `<i class="bl b${i % 4} ${st}" style="--d:${((i * 37) % 60) / 100}s"></i>`;
+    }
+    return `<div class="balloons${mini ? ' mini' : ''}" role="img" aria-label="風船 ${after}個">${h}</div>`;
+  }
+  const dotsHTML = (results, n) => `<ol class="dots" aria-label="進行">${Array.from({ length: n }, (_, i) => `<li class="${results[i] ? (results[i].ok ? 'ok' : 'ng') : ''}">${results[i] ? (results[i].ok ? '○' : '×') : i + 1}</li>`).join('')}</ol>`;
+  function kanjiResult(v) {
+    const r = v.reveal;
+    const msg = r.cleared ? '全問クリア！' : r.ok ? '正解！' : '不正解… ここで終了';
+    return `${dotsHTML(r.results, r.steps)}<p class="boom ${r.ok ? 'good' : 'bad'} sm">${msg}</p>
+<p class="center">挑戦者：<b>${esc(r.turnName)}</b>${r.given !== null ? `　回答：「${esc(r.given)}」` : '　（時間切れ）'}</p>
+<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>`;
+  }
+  function balloonResult(v) {
+    const r = v.reveal;
+    const msg = r.derailed ? '風船がなくなった…' : r.median === null ? '誰も答えなかった… 風船が30個割れた' : r.exact ? 'ぴったり！ 風船が10個増える！' : `ずれは${r.err}％ → 風船が${r.popped}個割れた`;
+    return `<div class="ans"><span class="mute">正解</span><b>${r.truth}％</b></div>
+<p class="center">みんなの予想（中央値）：<b>${r.median === null ? '-' : r.median + '％'}</b></p>
+<p class="boom ${r.derailed ? 'bad' : 'good'} sm">${msg}</p>${balloonsHTML(r.before, r.after)}
+<p class="center">のこり <b class="goldtxt">${r.after}</b>個${r.cleared ? '　クリア！' : ''}</p>
+${r.guesses.length ? `<h3>予想が近かった順</h3><ol class="lb">${r.guesses.map((g, i) => `<li><span class="rk">${i + 1}</span><span class="nm">${esc(g.name)}</span><span class="pt">${g.v}％<span class="gain">${g.err === 0 ? 'ぴったり' : '±' + g.err}</span></span></li>`).join('')}</ol>` : ''}`;
+  }
   const hostBar = () => `<div class="bar"><span class="chip">ホスト</span><span class="code-s">コード ${esc(S.v.code)}</span><button class="ghost" data-act="closeRoom">${S.armClose ? '本当に終了する' : 'ルームを終了'}</button></div>`;
-  const playBar = () => `<div class="bar"><span class="chip">${esc(S.name)}</span><span class="code-s">コード ${esc(S.v.code)}</span><button class="ghost" data-act="leave">退出</button></div>`;
-  const chipsHTML = (v) => `<ul class="chips">${v.players.map((p) => `<li>${esc(p.name)}</li>`).join('')}</ul>`;
+  const playBar = () => `<div class="bar"><span class="chip">${esc(S.name)}</span>${S.v.auto ? '<span class="chip">デモ</span>' : `<span class="code-s">コード ${esc(S.v.code)}</span>`}<button class="ghost" data-act="leave">${S.v.auto ? 'やめる' : '退出'}</button></div>`;
+  const chipsHTML = (v) => `<ul class="chips">${v.players.map((p) => `<li>${esc(p.name)}${p.bot ? '<span class="cpu">CPU</span>' : ''}</li>`).join('')}</ul>`;
+  const nextLabel = (v) => {
+    const q = v.question;
+    if (v.reveal.more) return '次の問題へ';
+    return v.qIndex + 1 >= v.total ? '最終結果へ' : '次のステージへ';
+  };
 
+  function headline(v) {
+    const r = v.reveal;
+    if (r.kind === 'bomber') return `<div class="boom ${r.success ? 'good' : 'bad'}">${r.success ? 'CLEAR!' : 'BOOM!'}</div>`;
+    return '';
+  }
+  function troccoResult(v) {
+    const r = v.reveal;
+    const q = v.question;
+    const from = r.step;
+    const to = r.ok ? r.step + 1 : r.step;
+    const msg = r.cleared ? 'ゴール！ 全問クリア！' : r.ok ? '正解！ トロッコが進みます' : r.majority === null ? '同数で決まらず… トロッコが動けません' : '不正解… 脱線！';
+    return `${trackSVG(r.steps, from, to, r.derailed)}<p class="boom ${r.ok ? 'good' : 'bad'} sm">${msg}</p>
+${duelHTML(q, 'result', r)}`;
+  }
+  function bomberResult(v) {
+    const r = v.reveal;
+    const q = v.question;
+    return `${headline(v)}<h3>出た答え（${q.found.length}/${r.need}）</h3>${slotsHTML({ need: Math.max(r.need, q.found.length), found: q.found })}
+${r.missed.length ? `<h3>出なかった答え</h3><div class="missed">${r.missed.map((s) => `<span>${esc(s)}</span>`).join('')}</div>` : ''}`;
+  }
+
+  // ---------- 画面: ホスト ----------
   function vHost() {
     const v = S.v;
     if (!v) return '<p class="center mute">接続中…</p>';
@@ -550,36 +1445,93 @@ ${d.questions.map(vQuestionEditor).join('')}
       return `${hostBar()}<section class="panel lobby"><p class="mute">参加コード</p><div class="code">${esc(v.code)}</div>
 <p>参加する人は、このページを開いてコードを入力してください。</p>
 ${v.players.length ? chipsHTML(v) : '<p class="hint">まだ誰も参加していません</p>'}
-<p class="mute">${v.players.length}人が参加中　全${v.total}問</p>
-<button class="btn gold big" data-act="start" ${v.players.length ? '' : 'disabled'}>出題スタート</button></section>`;
+<p class="mute">${v.players.length}人が参加中　全${v.total}ステージ</p>
+<button class="btn gold big" data-act="start" ${v.players.length ? '' : 'disabled'}>出題スタート</button>
+<button class="btn" data-act="addbot">CPUを追加（動作確認・人数合わせ）</button></section>`;
     }
     if (v.phase === 'question') {
+      if (q.type === 'bomber') {
+        return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>
+<div class="bombrow"><div class="bombwrap" id="bombwrap">${BOMB_SVG}</div><h1 class="qtext">${esc(q.text)}</h1></div>
+${slotsHTML(q)}<p class="turn">いまの回答者：<b>${q.turn ? esc(q.turn.name) : '-'}</b></p>${wrongsHTML(q)}
+<div class="row"><button class="btn" data-act="pass">次の人へ（離席のとき）</button><button class="btn danger" data-act="reveal">爆発させる（終了）</button></div>`;
+      }
+      if (q.type === 'trocco') {
+        return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>
+${trackSVG(q.steps, q.results.length, q.results.length, false)}<h1 class="qtext">${esc(q.text)}</h1>${duelHTML(q, 'static', null)}
+<div class="row"><span class="chip" id="acount"></span><button class="btn gold" data-act="reveal">締め切って判定</button></div>`;
+      }
+      if (q.type === 'kanji') {
+        return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>${dotsHTML(q.results, q.steps)}
+<p class="turn">挑戦者：<b>${q.turn ? esc(q.turn.name) : '-'}</b>　（1問でも間違えると終了）</p><h1 class="qtext">${esc(q.text)}</h1>
+<div class="row"><button class="btn" data-act="pass">次の人へ（離席のとき）</button><button class="btn gold" data-act="reveal">締め切って判定</button></div>`;
+      }
+      if (q.type === 'balloon') {
+        return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div><h1 class="qtext">${esc(q.text)}</h1>
+<p class="center mute">のこりの風船 <b class="goldtxt">${q.balloons}</b>個　（みんなの予想の中央値で判定）</p>${balloonsHTML(q.balloons, q.balloons, true)}
+<div class="row"><span class="chip" id="acount"></span><button class="btn gold" data-act="reveal">締め切って判定</button></div>`;
+      }
       return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div><h1 class="qtext">${esc(q.text)}</h1>
 ${q.type === 'choice' ? choicesStatic(q, null) : '<p class="hint center">入力式：みんなの端末に回答欄が出ています</p>'}
 <div class="row"><span class="chip" id="acount"></span><button class="btn gold" data-act="reveal">締め切って答え合わせ</button></div>`;
     }
     if (v.phase === 'reveal') {
-      const last = v.qIndex + 1 >= v.total;
-      return `${hostBar()}${qHead(v, false)}<h2 class="qtext sm">${esc(q.text)}</h2>
-<div class="ans"><span class="mute">正解</span><b>${esc(v.reveal.show)}</b></div>${distHTML(v)}
-<h3>ランキング TOP5</h3>${lbHTML(v.board, 5, null)}
-<button class="btn gold big" data-act="next">${last ? '最終結果へ' : '次の問題へ'}</button>`;
+      const r = v.reveal;
+      let main;
+      if (r.kind === 'bomber') main = `<h2 class="qtext sm">${esc(q.text)}</h2>${bomberResult(v)}`;
+      else if (r.kind === 'trocco') main = `<h2 class="qtext sm">${esc(q.text)}</h2>${troccoResult(v)}<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>`;
+      else if (r.kind === 'kanji') main = `<h2 class="qtext sm">${esc(q.text)}</h2>${kanjiResult(v)}`;
+      else if (r.kind === 'balloon') main = `<h2 class="qtext sm">${esc(q.text)}</h2>${balloonResult(v)}`;
+      else main = `<h2 class="qtext sm">${esc(q.text)}</h2><div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>${distHTML(v)}`;
+      return `${hostBar()}${qHead(v, false)}${main}<h3>ランキング TOP5</h3>${lbHTML(v.board, 5, null)}
+<button class="btn gold big" data-act="next">${nextLabel(v)}</button>`;
     }
     return `${hostBar()}<div class="brand"><div class="logo">最終<span>結果</span></div></div>${podiumHTML(v.board)}${lbHTML(v.board, 50, null)}
 <button class="btn big" data-act="closeRoom">${S.armClose ? '本当に終了する' : 'ルームを終了'}</button>`;
   }
 
+  // ---------- 画面: 参加者 ----------
   function vPlay() {
     const v = S.v;
     if (!v) return '<p class="center mute">接続中…</p>';
     const q = v.question;
     const me = v.board.find((b) => b.id === S.pid);
     if (v.phase === 'lobby') {
-      return `${playBar()}<div class="waitbox"><p class="pulse">ホストの開始を待っています…</p></div>
+      return `${playBar()}<div class="waitbox"><p class="pulse">${v.auto ? 'まもなく始まります…' : 'ホストの開始を待っています…'}</p></div>
 <section class="panel"><h3>参加者 ${v.players.length}人</h3>${chipsHTML(v)}</section>`;
     }
     if (v.phase === 'question') {
       const ans = v.me && v.me.answered;
+      if (q.type === 'bomber') {
+        const mine = q.turn && q.turn.pid === S.pid;
+        return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>
+<div class="bombrow"><div class="bombwrap" id="bombwrap">${BOMB_SVG}</div><h1 class="qtext sm">${esc(q.text)}</h1></div>${slotsHTML(q)}
+${mine
+    ? '<div class="myturn">あなたの番！ 答えを入力</div><div class="answer-row live"><input id="ans" type="text" maxlength="60" autocomplete="off" placeholder="答えを入力" aria-label="答え"><button class="btn gold" data-act="sendText">答える</button></div>'
+    : `<p class="turn">いまは <b>${q.turn ? esc(q.turn.name) : '-'}</b> さんの番</p>`}
+${wrongsHTML(q)}`;
+      }
+      if (q.type === 'trocco') {
+        const mine = ans ? v.me.v : null;
+        return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>
+${trackSVG(q.steps, q.results.length, q.results.length, false)}<h1 class="qtext sm">${esc(q.text)}</h1>
+${ans ? duelHTML(q, 'static', { mine }) : duelHTML(q, 'pick', null)}
+${ans ? '<div class="waitbox"><p class="pulse">選びました。みんなの結果を待っています…</p></div>' : '<p class="hint center">みんなで左右に分かれて、多数派が正解ならトロッコが進みます</p>'}`;
+      }
+      if (q.type === 'kanji') {
+        const mine = q.turn && q.turn.pid === S.pid;
+        return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>${dotsHTML(q.results, q.steps)}<h1 class="qtext sm">${esc(q.text)}</h1>
+${mine
+    ? (ans ? '<div class="waitbox"><p class="pulse">判定中…</p></div>' : '<div class="myturn">あなたの番！ 1問でも間違えると終了</div><div class="answer-row live"><input id="ans" type="text" maxlength="60" autocomplete="off" placeholder="答えを入力" aria-label="答え"><button class="btn gold" data-act="sendText">答える</button></div>')
+    : `<p class="turn">いまは <b>${q.turn ? esc(q.turn.name) : '-'}</b> さんの番</p>`}`;
+      }
+      if (q.type === 'balloon') {
+        return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div><h1 class="qtext sm">${esc(q.text)}</h1>
+<p class="center mute">のこりの風船 <b class="goldtxt">${q.balloons}</b>個</p>${balloonsHTML(q.balloons, q.balloons, true)}
+${ans
+    ? `<div class="ans"><span class="mute">あなたの予想</span><b>${v.me.v}％</b></div><div class="waitbox"><p class="pulse">みんなの予想を待っています…</p></div>`
+    : '<div class="guess live"><div class="gnum"><input id="ans" type="number" min="0" max="100" inputmode="numeric" value="50" aria-label="予想（％）"><span>％</span></div><input id="rng" type="range" min="0" max="100" value="50" aria-label="スライダー"><button class="btn gold big" data-act="sendNum">この数字で答える</button></div>'}`;
+      }
       let input;
       if (q.type === 'choice') {
         input = `<div class="chs">${q.choices.map((c, i) => (ans
@@ -594,14 +1546,26 @@ ${q.type === 'choice' ? choicesStatic(q, null) : '<p class="hint center">入力�
 ${ans ? '<div class="waitbox"><p class="pulse">回答しました。結果を待っています…</p></div>' : ''}`;
     }
     if (v.phase === 'reveal') {
+      const r = v.reveal;
       const last = me && me.last && me.last.q === v.qIndex ? me.last : null;
       const ok = !!(last && last.ok);
-      const note = !last ? '' : ok ? `+${last.pts}点` : last.answered ? '不正解' : '未回答';
-      return `${playBar()}${qHead(v, false)}<div class="verdict ${ok ? 'ok' : 'ng'}">${ok ? '○' : '×'}</div><p class="pts">${note}</p>
-<div class="ans"><span class="mute">正解</span><b>${esc(v.reveal.show)}</b></div>
+      const wait = `<div class="waitbox"><p class="hint">${v.auto ? 'このあと自動で次に進みます' : 'ホストが次へ進むまでお待ちください'}</p></div>`;
+      let main;
+      if (r.kind === 'bomber') {
+        main = `${bomberResult(v)}<p class="pts">${last && last.pts > 0 ? `あなたの獲得 +${last.pts}点` : 'あなたの獲得 0点'}</p>`;
+      } else if (r.kind === 'kanji') {
+        main = `${kanjiResult(v)}<p class="pts">${last && last.pts > 0 ? `あなたの獲得 +${last.pts}点` : ''}</p>`;
+      } else if (r.kind === 'balloon') {
+        main = `${balloonResult(v)}<p class="pts">${v.me && v.me.answered ? `あなたの予想 ${v.me.v}％ → +${last ? last.pts : 0}点` : '未回答'}</p>`;
+      } else if (r.kind === 'trocco') {
+        main = `${troccoResult(v)}<p class="pts">${!last ? '' : ok ? `あなたの選択は正解 +${last.pts}点` : last.pts > 0 ? `+${last.pts}点` : last.answered ? 'あなたの選択は不正解' : '未回答'}</p>`;
+      } else {
+        const note = !last ? '' : ok ? `+${last.pts}点` : last.answered ? '不正解' : '未回答';
+        main = `<div class="verdict ${ok ? 'ok' : 'ng'}">${ok ? '○' : '×'}</div><p class="pts">${note}</p><div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>`;
+      }
+      return `${playBar()}${qHead(v, false)}${main}
 ${me ? `<p class="center">現在 <b>${rankOf(v.board, me.total)}位</b> / ${v.board.length}人（${me.total}点）</p>` : ''}
-<h3>ランキング TOP5</h3>${lbHTML(v.board, 5, S.pid)}
-<div class="waitbox"><p class="hint">ホストが次へ進むまでお待ちください</p></div>`;
+<h3>ランキング TOP5</h3>${lbHTML(v.board, 5, S.pid)}${wait}`;
     }
     return `${playBar()}<div class="bigrank"><span class="mute">あなたの順位</span><b>${me ? rankOf(v.board, me.total) : '-'}位</b><p>${me ? me.total : 0}点 ／ ${v.board.length}人中</p></div>
 ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
@@ -626,8 +1590,14 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     if (!v) return m + ':wait';
     const arm = S.armClose ? '!' : '';
     if (v.phase === 'lobby') return m + ':lobby:' + v.players.map((x) => x.id + x.name).join('|') + arm;
-    if (v.phase === 'question') return m + ':q:' + v.qIndex + ':' + (v.me && v.me.answered ? 1 : 0) + arm;
-    if (v.phase === 'reveal') return m + ':r:' + v.qIndex + ':' + v.board.map((b) => b.id + b.total).join() + arm;
+    if (v.phase === 'question') {
+      const q = v.question;
+      let ex = '';
+      if (q.type === 'bomber') ex = (q.turn ? q.turn.pid : '') + ':' + q.found.length + ':' + q.wrongs.length;
+      if (q.type === 'kanji') ex = q.turn ? q.turn.pid : '';
+      return `${m}:q:${v.qIndex}:${v.step}:${v.me && v.me.answered ? 1 : 0}:${ex}${arm}`;
+    }
+    if (v.phase === 'reveal') return `${m}:r:${v.qIndex}:${v.step}:${v.board.map((b) => b.id + b.total).join()}${arm}`;
     return m + ':f:' + v.board.map((b) => b.id + b.total).join() + arm;
   }
   function render(force) {
@@ -635,6 +1605,8 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     if (force || k !== S.lastKey) {
       S.lastKey = k;
       root.innerHTML = view();
+      const a = document.getElementById('ans');
+      if (a && a.type === 'text' && S.mode === 'play') { try { a.focus({ preventScroll: true }); } catch (e) { /* noop */ } }
     }
     tick();
   }
@@ -643,7 +1615,8 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     const v = S.v;
     const live = (S.mode === 'host' || S.mode === 'play') && v && v.phase === 'question';
     if (!live) { document.body.classList.remove('timeup'); return; }
-    const lim = v.question.limitSec * 1000;
+    const q = v.question;
+    const lim = q.limitSec * 1000;
     const left = Math.max(0, S.deadline - performance.now());
     const bar = document.getElementById('bar');
     if (bar) { bar.style.width = (left / lim) * 100 + '%'; bar.classList.toggle('low', left < 5000); }
@@ -651,6 +1624,17 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     if (tl) tl.textContent = Math.ceil(left / 1000) + '秒';
     const ac = document.getElementById('acount');
     if (ac) ac.textContent = `回答 ${v.answered} / ${v.connected}人`;
+    const bw = document.getElementById('bombwrap');
+    if (bw) bw.classList.toggle('low', left < 5000);
+    if (q.type === 'trocco') {
+      const tot = Math.max(1, v.connected);
+      [['vl', 'bl', q.votes.l], ['vr', 'br', q.votes.r]].forEach(([c, b, n]) => {
+        const ce = document.getElementById(c);
+        const be = document.getElementById(b);
+        if (ce) ce.textContent = n;
+        if (be) be.style.width = Math.min(100, (n / tot) * 100) + '%';
+      });
+    }
     document.body.classList.toggle('timeup', left <= 0);
   }
   setInterval(tick, 250);
@@ -690,6 +1674,12 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
   // ---------- 操作 ----------
   const hostCall = (action) => api(`/api/rooms/${S.code}/host`, { token: S.token, action }).catch((e) => toast(e.message));
   const A = {
+    async demo(d) {
+      try {
+        const r = await api('/api/demo', { game: d.g, name: val('nick').trim() });
+        enter('play', { code: r.code, pid: r.pid, token: r.token, name: r.name });
+      } catch (e) { toast(e.message); }
+    },
     async join() {
       const code = val('code').trim();
       const name = val('nick').trim();
@@ -721,7 +1711,16 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
       S.draft = { id: 'q' + rid(), title: '', updatedAt: 0, questions: [newQ('choice')] };
       S.mode = 'edit'; S.editRev++; render(true);
     },
-    addSample() { S.quizzes.unshift(sample()); saveQuizzes(); render(true); toast('サンプルを追加しました'); },
+    async addSample() {
+      try {
+        const s = await api('/api/sample', null, 'GET');
+        S.quizzes.unshift({
+          id: 'z' + rid(), title: s.title, updatedAt: Date.now(),
+          questions: s.questions.map((x) => ({ ...newQ(x.type), ...JSON.parse(JSON.stringify(x)), id: rid() })),
+        });
+        saveQuizzes(); render(true); toast('サンプルを追加しました');
+      } catch (e) { toast(e.message); }
+    },
     editQuiz(d) {
       const q = S.quizzes.find((x) => x.id === d.id);
       if (!q) return;
@@ -741,12 +1740,39 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     up(d) { const a = S.draft.questions; const i = +d.qi; if (i > 0) { [a[i - 1], a[i]] = [a[i], a[i - 1]]; S.editRev++; render(); } },
     down(d) { const a = S.draft.questions; const i = +d.qi; if (i < a.length - 1) { [a[i + 1], a[i]] = [a[i], a[i + 1]]; S.editRev++; render(); } },
     setType(d) { S.draft.questions[+d.qi].type = d.t; S.editRev++; render(); },
+    addStep(d) { const q = S.draft.questions[+d.qi]; if (q.steps.length < 5) { q.steps.push(newStep(q.type)); S.editRev++; render(); } },
+    async randomAdd() {
+      const type = val('rtype') || 'choice';
+      const n = type === 'choice' || type === 'text' ? 3 : 1;
+      try {
+        const r = await api(`/api/random?type=${encodeURIComponent(type)}&n=${n}`, null, 'GET');
+        addItems(r.questions);
+        toast(`${r.questions.length}件追加しました`);
+      } catch (e) { toast(e.message); }
+    },
+    async aiAdd() {
+      const type = val('rtype') || 'choice';
+      toast('AIが問題を作っています…');
+      try {
+        const r = await api('/api/ai', { type, topic: val('aitopic'), n: 3 });
+        addItems(r.questions);
+        toast(`${r.questions.length}件追加しました`);
+      } catch (e) { toast(e.message); }
+    },
+    async sendNum() {
+      const n = val('ans');
+      if (n === '' || !(+n >= 0 && +n <= 100)) return toast('0〜100の数字を入力してください');
+      await submit(Math.round(+n));
+    },
+    rmStep(d) { const q = S.draft.questions[+d.qi]; if (q.steps.length > 1) { q.steps.splice(+d.si, 1); S.editRev++; render(); } },
     save() { return persistDraft(); },
     async saveHost() { const q = persistDraft(); if (q) startHost(q); },
     // ホスト操作
     start() { return hostCall('start'); },
     reveal() { return hostCall('reveal'); },
     next() { return hostCall('next'); },
+    addbot() { return hostCall('addbot'); },
+    pass() { return hostCall('pass'); },
     closeRoom() {
       if (!S.armClose) { S.armClose = true; render(); setTimeout(() => { S.armClose = false; render(); }, 4000); return; }
       hostCall('close').then(() => { forget(); leave(); });
@@ -756,6 +1782,13 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     async pick(d) { await submit(+d.i); },
     async sendText() { await submit(val('ans')); },
   };
+
+  function addItems(list) {
+    if (S.mode !== 'edit' || !S.draft) return;
+    list.forEach((x) => S.draft.questions.push({ ...newQ(x.type), ...x, id: rid() }));
+    S.editRev++;
+    render();
+  }
 
   function persistDraft() {
     const d = S.draft;
@@ -783,10 +1816,18 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
   }
 
   async function submit(v) {
-    if (S.sending || !S.v || S.v.phase !== 'question' || (S.v.me && S.v.me.answered)) return;
+    const cur = S.v;
+    if (S.sending || !cur || cur.phase !== 'question') return;
+    if (cur.question.type !== 'bomber' && cur.me && cur.me.answered) return;
     if (typeof v === 'string' && !v.trim()) return toast('答えを入力してください');
     S.sending = true;
-    try { await api(`/api/rooms/${S.code}/answer`, { pid: S.pid, token: S.token, v }); } catch (e) { toast(e.message); }
+    try {
+      const j = await api(`/api/rooms/${S.code}/answer`, { pid: S.pid, token: S.token, v });
+      if (j.result === 'ng') toast('ざんねん！ もう一度');
+      else if (j.result === 'ok') toast('正解！');
+      const a = document.getElementById('ans');
+      if (a) { a.value = ''; a.focus(); }
+    } catch (e) { toast(e.message); }
     S.sending = false;
   }
 
@@ -799,6 +1840,8 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
   });
   root.addEventListener('input', (e) => {
     const t = e.target;
+    if (t.id === 'rng') { const a = document.getElementById('ans'); if (a) a.value = t.value; return; }
+    if (t.id === 'ans' && t.type === 'number') { const r = document.getElementById('rng'); if (r) r.value = t.value; return; }
     if (S.mode !== 'edit' || !S.draft || !t.dataset.f) return;
     const f = t.dataset.f;
     if (f === 'title') { S.draft.title = t.value; return; }
@@ -807,24 +1850,39 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     if (f === 'text') q.text = t.value;
     else if (f === 'choice') q.choices[+t.dataset.ci] = t.value;
     else if (f === 'answers') q.answers = t.value;
+    else if (q.steps[+t.dataset.si]) {
+      const s = q.steps[+t.dataset.si];
+      if (f === 'stext') s.text = t.value;
+      else if (f === 'sans') s.answers = t.value;
+      else if (f === 'sval') s.value = t.value;
+      else if (f === 'sleft') s.left = t.value;
+      else if (f === 'sright') s.right = t.value;
+    }
   });
   root.addEventListener('change', (e) => {
     const t = e.target;
     if (S.mode !== 'edit' || !S.draft || !t.dataset.f) return;
     const q = S.draft.questions[+t.dataset.qi];
     if (!q) return;
-    if (t.dataset.f === 'correct') q.correct = +t.dataset.ci;
-    else if (t.dataset.f === 'limit') q.limit = +t.value;
-    else if (t.dataset.f === 'mult') q.mult = t.checked ? 2 : 1;
+    const f = t.dataset.f;
+    if (f === 'correct') q.correct = +t.dataset.ci;
+    else if (f === 'scorrect' && q.steps[+t.dataset.si]) q.steps[+t.dataset.si].correct = +t.dataset.ci;
+    else if (f === 'limit') q.limit = +t.value;
+    else if (f === 'need') q.need = +t.value;
+    else if (f === 'mult') q.mult = t.checked ? 2 : 1;
   });
   root.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
-    if (e.target.id === 'ans') { e.preventDefault(); A.sendText(); }
+    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.target.id === 'ans') { e.preventDefault(); if (e.target.type === 'number') A.sendNum(); else A.sendText(); }
     else if (e.target.id === 'nick' || e.target.id === 'code') { e.preventDefault(); A.join(); }
   });
 
   render(true);
+  api('/api/features', null, 'GET').then((f) => {
+    if (f.ai) { S.ai = true; if (S.mode === 'edit') { S.editRev++; render(); } }
+  }).catch(() => {});
 }
+
 
 const ASSETS = {
   '/': ['text/html; charset=utf-8', INDEX_HTML],
@@ -887,13 +1945,32 @@ function eventsHandler(req, res, room, url) {
   room.clients.add(client);
   room.lastActive = Date.now();
   broadcast(room);
+  // デモプレイ: 本人がつながったら少し待って自動で始める
+  if (room.auto && role !== 'host' && !room.autoStarted) {
+    room.autoStarted = true;
+    setTimeout(() => { if (rooms.has(room.code) && room.phase === 'lobby') startItem(room, 0); }, 2200);
+  }
   req.on('close', () => {
     room.clients.delete(client);
     if (client.role === 'player') {
       const p = room.players.get(client.pid);
       if (p) p.conns = Math.max(0, p.conns - 1);
     }
-    if (rooms.has(room.code)) { broadcast(room); maybeEarlyReveal(room); }
+    if (!rooms.has(room.code)) return;
+    // 順番待ちの人が切断したら、次の人へ回す
+    if (room.phase === 'question' && curItem(room).type === 'bomber' && room.bomber.turnPid === client.pid) {
+      room.bomber.turnPid = nextTurn(room, client.pid);
+      botTurn(room);
+    }
+    if (room.phase === 'question' && curItem(room).type === 'kanji' && room.run.turnPid === client.pid) {
+      room.run.turnPid = nextTurn(room, client.pid);
+      botKanji(room);
+    }
+    broadcast(room);
+    maybeEarlyReveal(room);
+    if (room.auto && ![...room.clients].some((c) => c.role === 'player')) {
+      setTimeout(() => { if (rooms.has(room.code) && ![...room.clients].length) closeRoom(room); }, 30000);
+    }
   });
 }
 
@@ -901,17 +1978,32 @@ async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   if (p === '/healthz') return json(res, 200, { ok: true, rooms: rooms.size });
+  if (req.method === 'GET' && p === '/api/sample') return json(res, 200, SAMPLE);
+  if (req.method === 'GET' && p === '/api/features') return json(res, 200, { ai: !!process.env.ANTHROPIC_API_KEY });
+  if (req.method === 'GET' && p === '/api/random') {
+    return json(res, 200, { questions: randomItems(url.searchParams.get('type'), url.searchParams.get('n')) });
+  }
+  if (req.method === 'POST' && p === '/api/ai') {
+    const body = await readBody(req);
+    return json(res, 200, { questions: await aiGenerate(body.type, body.topic, body.n) });
+  }
 
   if (req.method === 'POST' && p === '/api/rooms') {
-    if (rooms.size >= MAX_ROOMS) throw err('ただいま混み合っています。しばらくしてからお試しください', 503);
     const body = await readBody(req);
-    const quiz = sanitizeQuiz(body.quiz);
-    const room = {
-      code: newCode(), hostToken: token(), quiz, phase: 'lobby', qIndex: -1, startedAt: 0,
-      players: new Map(), answers: new Map(), clients: new Set(), reveal: null, timer: null, lastActive: Date.now(),
-    };
-    rooms.set(room.code, room);
+    const room = makeRoom(sanitizeQuiz(body.quiz));
     return json(res, 200, { code: room.code, token: room.hostToken });
+  }
+
+  // ひとりで試す: CPUと一緒に、すぐ遊べる自動進行のルームを作る
+  if (req.method === 'POST' && p === '/api/demo') {
+    const body = await readBody(req);
+    const set = DEMOS[body.game];
+    if (!set) throw err('不明なデモです');
+    const room = makeRoom(sanitizeQuiz(set));
+    room.auto = true;
+    const me = addPlayer(room, clean(body.name, 12) || 'あなた', {});
+    for (let i = 0; i < 3; i++) addBot(room);
+    return json(res, 200, { code: room.code, pid: me.id, token: me.token, name: me.name });
   }
 
   const m = p.match(/^\/api\/rooms\/(\d{4})\/(events|join|answer|host)$/);
@@ -926,20 +2018,16 @@ async function handle(req, res) {
     const body = await readBody(req);
 
     if (act === 'join') {
-      if (body.pid && room.players.get(body.pid) && room.players.get(body.pid).token === body.token) {
-        const ex = room.players.get(body.pid);
-        return json(res, 200, { pid: ex.id, token: ex.token, name: ex.name });
-      }
+      const ex = room.players.get(body.pid);
+      if (ex && ex.token === body.token) return json(res, 200, { pid: ex.id, token: ex.token, name: ex.name });
+      if (room.auto) throw err('このルームには参加できません');
       const name = clean(body.name, 12);
       if (!name) throw err('ニックネームを入力してください');
       if (room.players.size >= MAX_PLAYERS) throw err('このルームは満員です');
-      const dup = [...room.players.values()].some((x) => norm(x.name) === norm(name));
-      if (dup) throw err('同じニックネームの人がいます。別の名前にしてください');
-      const pl = {
-        id: 'p' + crypto.randomBytes(5).toString('hex'), token: token(), name, total: 0, streak: 0,
-        last: null, conns: 0, joinedAt: Date.now(),
-      };
-      room.players.set(pl.id, pl);
+      if ([...room.players.values()].some((x) => norm(x.name) === norm(name))) {
+        throw err('同じニックネームの人がいます。別の名前にしてください');
+      }
+      const pl = addPlayer(room, name, {});
       broadcast(room);
       return json(res, 200, { pid: pl.id, token: pl.token, name: pl.name });
     }
@@ -948,20 +2036,30 @@ async function handle(req, res) {
       const pl = room.players.get(body.pid);
       if (!pl || pl.token !== body.token) throw err('認証に失敗しました', 403);
       if (room.phase !== 'question') throw err('いまは回答できません');
-      const q = room.quiz.questions[room.qIndex];
-      const ms = Date.now() - room.startedAt;
-      if (ms > q.limitSec * 1000 + GRACE_MS) throw err('時間切れです');
-      const ans = room.answers.get(room.qIndex);
-      if (ans.has(pl.id)) throw err('回答済みです');
+      const it = curItem(room);
+      if (Date.now() - room.startedAt > it.limitSec * 1000 + GRACE_MS) throw err('時間切れです');
+
+      if (it.type === 'bomber') {
+        if (room.bomber.turnPid !== pl.id) throw err('あなたの番ではありません');
+        const t = clean(body.v, 60);
+        if (!t) throw err('答えを入力してください');
+        const r = bomberTry(room, pl, t);
+        if (r === 'dup') throw err('それはもう出ています');
+        return json(res, 200, { ok: true, result: r });
+      }
+
+      if (it.type === 'kanji' && room.run.turnPid !== pl.id) throw err('あなたの番ではありません');
+      if (room.cur.has(pl.id)) throw err('回答済みです');
       let v = body.v;
-      if (q.type === 'choice') {
+      if (it.type === 'choice' || it.type === 'trocco' || it.type === 'balloon') {
+        const n = it.type === 'choice' ? it.choices.length : it.type === 'trocco' ? 2 : 101;
         v = Number(v);
-        if (!Number.isInteger(v) || v < 0 || v >= q.choices.length) throw err('不正な回答です');
+        if (!Number.isInteger(v) || v < 0 || v >= n) throw err('不正な回答です');
       } else {
         v = clean(v, 60);
         if (!v) throw err('回答を入力してください');
       }
-      ans.set(pl.id, { v, ms: Math.max(0, ms) });
+      room.cur.set(pl.id, { v, ms: Math.max(0, Date.now() - room.startedAt) });
       broadcast(room);
       maybeEarlyReveal(room);
       return json(res, 200, { ok: true });
@@ -969,20 +2067,35 @@ async function handle(req, res) {
 
     if (act === 'host') {
       if (body.token !== room.hostToken) throw err('認証に失敗しました', 403);
-      const total = room.quiz.questions.length;
       switch (body.action) {
         case 'start':
           if (room.phase !== 'lobby') throw err('すでに開始しています');
           if (!room.players.size) throw err('参加者がいません');
-          startQuestion(room, 0);
+          startItem(room, 0);
           break;
         case 'reveal':
           reveal(room);
           break;
         case 'next':
           if (room.phase !== 'reveal') throw err('答え合わせの後に進めます');
-          if (room.qIndex + 1 < total) startQuestion(room, room.qIndex + 1);
-          else { room.phase = 'final'; broadcast(room); }
+          advance(room);
+          break;
+        case 'addbot':
+          if (room.phase !== 'lobby') throw err('開始前にだけ追加できます');
+          if ([...room.players.values()].filter((x) => x.bot).length >= 5) throw err('CPUは5人までです');
+          if (!addBot(room)) throw err('CPUを追加できません');
+          broadcast(room);
+          break;
+        case 'pass':
+          if (room.phase === 'question' && curItem(room).type === 'bomber') {
+            room.bomber.turnPid = nextTurn(room, room.bomber.turnPid);
+            broadcast(room);
+            botTurn(room);
+          } else if (room.phase === 'question' && curItem(room).type === 'kanji' && !room.cur.size) {
+            room.run.turnPid = nextTurn(room, room.run.turnPid);
+            broadcast(room);
+            botKanji(room);
+          }
           break;
         case 'close':
           closeRoom(room);
