@@ -5,8 +5,10 @@
 // ステージの種類
 //   choice  : 4択クイズ
 //   text    : 入力式クイズ
-//   bomber  : ファイブボンバー(答えが複数あるお題に、順番に答える。時間切れで爆発)
-//   trocco  : トロッコアドベンチャー(二択を全員で選び、多数派が正解なら進む)
+//   bomber  : ファイブボンバー(個人戦。答えが複数あるお題に、全員が同時に答える。時間切れで爆発)
+//   trocco  : トロッコアドベンチャー(個人戦。自分のトロッコに乗って、分かれ道で正しい側を選ぶ)
+//   kanji   : ファイブツアーズ(5人チーム戦。順番に答え、間違えた人は交代して退場)
+//   balloon : パーセントバルーン(みんなで気球に乗って％を予想。中央値のずれだけ風船が割れる)
 const http = require('http');
 const crypto = require('crypto');
 
@@ -204,16 +206,14 @@ const connectedPlayers = (room) => [...room.players.values()].filter((p) => p.co
 const curItem = (room) => room.quiz.items[room.qIndex];
 
 // ---- 状態をクライアント向けの形にする(正解は公開フェーズまで含めない) ----
-function viewQuestion(room, it) {
+function viewQuestion(room, it, client) {
   const base = { type: it.type, text: it.text, limitSec: it.limitSec, mult: it.mult };
   if (it.type === 'choice') base.choices = it.choices;
   if (it.type === 'bomber') {
-    const b = room.bomber;
-    const turn = b.turnPid && room.players.get(b.turnPid);
     base.need = it.need;
-    base.found = b.found.map((f) => ({ show: it.answers[f.idx].show, by: f.name }));
-    base.turn = turn ? { pid: turn.id, name: turn.name } : null;
-    base.wrongs = b.wrongs.slice(-5);
+    base.progress = [...room.players.values()]
+      .map((p) => { const st = room.bomber.per.get(p.id); return { name: p.name, n: st ? st.found.length : 0, done: !!(st && st.done) }; })
+      .sort((a, b) => b.n - a.n);
   }
   if (it.type === 'trocco') {
     const s = it.steps[room.step];
@@ -222,20 +222,26 @@ function viewQuestion(room, it) {
     base.choices = s.choices;
     base.step = room.step;
     base.steps = it.steps.length;
-    base.results = room.run.results.map((r) => ({ ok: r.ok }));
-    let l = 0;
-    let r = 0;
-    for (const a of room.cur.values()) { if (a.v === 0) l++; else r++; }
-    base.votes = { l, r };
+    base.aliveN = trAlive(room).length;
+    base.riders = room.run.riders;
+    // 多数派は表示しない(個人戦なので、ほかの人の選択はヒントになる)。ホストにだけ見せる
+    if (client.role === 'host') {
+      let l = 0;
+      let r = 0;
+      for (const a of room.cur.values()) { if (a.v === 0) l++; else r++; }
+      base.votes = { l, r };
+    }
   }
   if (it.type === 'kanji') {
-    const s = it.steps[room.step];
-    const turn = room.players.get(room.run.turnPid);
+    const run = room.run;
     base.title = it.text;
-    base.text = s.text;
+    base.text = it.steps[room.step].text;
     base.step = room.step;
     base.steps = it.steps.length;
-    base.results = room.run.results.map((r) => ({ ok: r.ok, name: r.name }));
+    base.solved = run.solved;
+    base.team = run.team.map((pid) => ({ pid, name: room.players.get(pid).name, out: run.out.has(pid) }));
+    base.misses = run.stepMisses.slice();
+    const turn = room.players.get(run.turnPid);
     base.turn = turn ? { pid: turn.id, name: turn.name } : null;
   }
   if (it.type === 'balloon') {
@@ -272,21 +278,26 @@ function view(room, client) {
     reveal: null,
     me: null,
   };
-  if (it && (room.phase === 'question' || room.phase === 'reveal')) v.question = viewQuestion(room, it);
+  if (it && (room.phase === 'question' || room.phase === 'reveal')) v.question = viewQuestion(room, it, client);
   if (room.phase === 'question') v.remainingMs = Math.max(0, it.limitSec * 1000 - (Date.now() - room.startedAt));
   if (room.phase === 'reveal' || room.phase === 'final') v.reveal = room.reveal;
   if (client.role === 'player') {
     const p = room.players.get(client.pid);
     if (p) {
       const a = room.cur.get(p.id);
-      v.me = { id: p.id, name: p.name, answered: !!a, v: a ? a.v : null };
+      v.me = { id: p.id, name: p.name, answered: !!a, v: a ? a.v : null, tr: p.tr ? { alive: p.tr.alive, hist: p.tr.hist } : null, bomb: null };
+      if (it && it.type === 'bomber' && room.bomber) {
+        const st = room.bomber.per.get(p.id) || { found: [], wrongs: [], done: false };
+        v.me.bomb = { found: st.found.map((k) => ({ idx: k, show: it.answers[k].show })), wrongs: st.wrongs.slice(-6), done: st.done };
+      }
     }
   }
   return v;
 }
 
-function broadcast(room) {
+function broadcast(room, filter) {
   for (const c of room.clients) {
+    if (filter && !filter(c)) continue;
     try {
       c.res.write(`event: state\ndata: ${JSON.stringify(view(room, c))}\n\n`);
     } catch (e) { /* 切断済み */ }
@@ -316,9 +327,20 @@ function startItem(room, i) {
   room.step = 0;
   room.cur = new Map();
   const it = curItem(room);
-  if (it.type === 'bomber') room.bomber = { found: [], wrongs: [], turnPid: nextTurn(room, null), pts: new Map() };
-  if (it.type === 'trocco') room.run = { alive: true, results: [] };
-  if (it.type === 'kanji') room.run = { alive: true, results: [], turnPid: nextTurn(room, null) };
+  if (it.type === 'bomber') room.bomber = { per: new Map() };
+  if (it.type === 'trocco') {
+    room.run = { results: [], riders: room.players.size };
+    for (const p of room.players.values()) p.tr = { alive: true, hist: [] };
+  }
+  if (it.type === 'kanji') {
+    // 出番の少ない人から5人を選ぶ(同じ人ばかりにならないように)
+    const online = [...room.players.values()].filter((p) => p.conns > 0);
+    const pool = (online.length ? online : [...room.players.values()])
+      .map((p) => [p, (p.kTurns || 0) + Math.random()]).sort((x, y) => x[1] - y[1]).map((x) => x[0]).slice(0, 5);
+    pool.forEach((p) => { p.kTurns = (p.kTurns || 0) + 1; });
+    const team = shuffle(pool.map((p) => p.id));
+    room.run = { team, out: new Set(), turnPid: team[0], solved: 0, stepMisses: [] };
+  }
   if (it.type === 'balloon') room.run = { alive: true, results: [], balloons: 100 };
   beginTimer(room, it);
 }
@@ -328,16 +350,19 @@ function startStep(room) {
   room.step += 1;
   room.cur = new Map();
   const it = curItem(room);
-  if (it.type === 'kanji') room.run.turnPid = nextTurn(room, room.run.turnPid);
+  if (it.type === 'kanji') { room.run.stepMisses = []; room.run.turnPid = nextAlive(room, room.run.turnPid); }
   beginTimer(room, it);
 }
-
-const STEPPED = ['trocco', 'kanji', 'balloon'];
 
 function advance(room) {
   if (room.phase !== 'reveal') return;
   const it = curItem(room);
-  if (STEPPED.includes(it.type) && room.run.alive && room.step + 1 < it.steps.length) return startStep(room);
+  if (it.type === 'kanji') {
+    if (room.reveal.retry) return startRetry(room);
+    if (room.reveal.ok && room.step + 1 < it.steps.length) return startStep(room);
+  }
+  if (it.type === 'trocco' && room.reveal.more) return startStep(room);
+  if (it.type === 'balloon' && room.run.alive && room.step + 1 < it.steps.length) return startStep(room);
   if (room.qIndex + 1 < room.quiz.items.length) return startItem(room, room.qIndex + 1);
   clearTimers(room);
   room.phase = 'final';
@@ -398,83 +423,100 @@ function revealQuiz(room, it) {
   afterReveal(room, 5500);
 }
 
-// ---- ファイブボンバー ----
-function nextTurn(room, afterPid) {
-  const all = [...room.players.values()];
-  if (!all.length) return null;
-  const start = afterPid ? all.findIndex((p) => p.id === afterPid) + 1 : 0;
-  for (let k = 0; k < all.length; k++) {
-    const p = all[(start + k) % all.length];
-    if (p.conns > 0) return p.id;
-  }
-  return null;
+// ---- ファイブボンバー(個人戦) ----
+// 全員が同時に、自分の爆弾(同じ制限時間)に向かって答えを出す。答えは人ごとに数える。
+function bomberState(room, pid) {
+  let st = room.bomber.per.get(pid);
+  if (!st) { st = { found: [], wrongs: [], done: false }; room.bomber.per.set(pid, st); }
+  return st;
 }
 
 function bomberTry(room, pl, text) {
   const it = curItem(room);
-  const b = room.bomber;
+  const st = bomberState(room, pl.id);
+  if (st.done) return 'done';
   const n = norm(text);
-  const free = it.answers.findIndex((a, k) => a.acc.includes(n) && !b.found.some((f) => f.idx === k));
+  const free = it.answers.findIndex((a, k) => a.acc.includes(n) && !st.found.includes(k));
   if (free < 0) {
-    if (it.answers.some((a) => a.acc.includes(n))) return 'dup';
-    b.wrongs.push({ name: pl.name, text: clean(text, 30) });
-    if (b.wrongs.length > 20) b.wrongs.shift();
-    broadcast(room);
+    if (it.answers.some((a, k) => a.acc.includes(n) && st.found.includes(k))) return 'dup';
+    st.wrongs.push(clean(text, 30));
+    if (st.wrongs.length > 12) st.wrongs.shift();
+    broadcast(room, (c) => c.role === 'player' && c.pid === pl.id);
     return 'ng';
   }
-  b.found.push({ idx: free, pid: pl.id, name: pl.name });
-  b.pts.set(pl.id, (b.pts.get(pl.id) || 0) + 100 * it.mult);
-  if (b.found.length >= it.need) { reveal(room); return 'ok'; }
-  b.turnPid = nextTurn(room, pl.id);
-  broadcast(room);
-  botTurn(room);
+  st.found.push(free);
+  if (st.found.length >= it.need) st.done = true;
+  broadcast(room, (c) => c.role === 'host' || c.pid === pl.id);
+  if (st.done) maybeEarlyReveal(room);
   return 'ok';
 }
 
 function revealBomber(room, it) {
-  const b = room.bomber;
-  const success = b.found.length >= it.need;
+  const counts = it.answers.map(() => 0);
+  let clearedN = 0;
   for (const p of room.players.values()) {
-    const earned = b.pts.get(p.id) || 0;
-    const pts = earned + (success ? 200 * it.mult : 0);
+    const st = room.bomber.per.get(p.id);
+    const found = st ? st.found.length : 0;
+    const ok = found >= it.need;
+    if (ok) clearedN++;
+    if (st) st.found.forEach((k) => { counts[k]++; });
+    const pts = (found * 100 + (ok ? 200 : 0)) * it.mult;
     p.total += pts;
-    p.last = { q: room.qIndex, ok: pts > 0, pts, answered: true };
+    p.last = { q: room.qIndex, ok, pts, answered: found > 0 };
   }
   room.reveal = {
-    kind: 'bomber', q: room.qIndex, success, need: it.need,
-    missed: it.answers.filter((a, k) => !b.found.some((f) => f.idx === k)).map((a) => a.show).slice(0, 24),
+    kind: 'bomber', q: room.qIndex, need: it.need, clearedN, players: room.players.size,
+    answers: it.answers.map((a, k) => ({ show: a.show, n: counts[k] })),
   };
-  afterReveal(room, 8000);
+  afterReveal(room, 9000);
 }
 
-// ---- トロッコアドベンチャー ----
+// ---- トロッコアドベンチャー(個人戦) ----
+// 全員が自分のトロッコに乗り、分かれ道で左右を選ぶ。間違えた人はその場で脱線し、残りは観戦。
+const trAlive = (room) => [...room.players.values()].filter((p) => p.tr && p.tr.alive);
+
 function revealTrocco(room, it) {
   const s = it.steps[room.step];
   const last = room.step === it.steps.length - 1;
+  const riders = trAlive(room);
+  const ids = new Set(riders.map((p) => p.id));
   let l = 0;
   let r = 0;
-  for (const a of room.cur.values()) { if (a.v === 0) l++; else r++; }
-  const majority = l > r ? 0 : r > l ? 1 : null;
-  const ok = majority !== null && majority === s.correct;
-  const cleared = ok && last;
-  for (const p of room.players.values()) {
+  let survived = 0;
+  for (const p of riders) {
     const a = room.cur.get(p.id);
     const good = !!a && a.v === s.correct;
-    const pts = (good ? 100 * it.mult : 0) + (cleared ? 300 * it.mult : 0);
+    if (a) { if (a.v === 0) l++; else r++; }
+    p.tr.hist.push(good);
+    if (good) survived++; else p.tr.alive = false;
+    const pts = (good ? 100 * it.mult : 0) + (good && last ? 300 * it.mult : 0);
     p.total += pts;
     p.last = { q: room.qIndex, ok: good, pts, answered: !!a };
   }
-  room.run.results.push({ ok, l, r });
-  if (!ok) room.run.alive = false;
+  for (const p of room.players.values()) if (!ids.has(p.id)) p.last = { q: room.qIndex, ok: false, pts: 0, answered: false };
+  room.run.results.push({ riders: riders.length, survived });
   room.reveal = {
     kind: 'trocco', q: room.qIndex, step: room.step, steps: it.steps.length, correct: s.correct, show: s.choices[s.correct],
-    l, r, majority, ok, cleared, derailed: !ok, more: room.run.alive && room.step + 1 < it.steps.length,
-    results: room.run.results.map((x) => ({ ok: x.ok })),
+    l, r, riders: riders.length, survived, derailed: riders.length - survived,
+    cleared: last && survived > 0, more: survived > 0 && !last,
+    results: room.run.results.map((x) => ({ n: x.survived })),
   };
-  afterReveal(room, 5500);
+  afterReveal(room, 6000);
 }
 
-// ---- ファイブツアーズ(漢字) ----
+// ---- ファイブツアーズ(漢字・5人チーム) ----
+// 5人のチームが順番に1問ずつ答える。間違えた人は交代(その人は退場)で、次の人が同じ問題に挑戦する。
+function nextAlive(room, afterPid) {
+  const run = room.run;
+  const n = run.team.length;
+  const start = run.team.indexOf(afterPid);
+  for (let k = 1; k <= n; k++) {
+    const pid = run.team[(start + k + n) % n];
+    if (!run.out.has(pid)) return pid;
+  }
+  return null;
+}
+
 function revealKanji(room, it) {
   const s = it.steps[room.step];
   const last = room.step === it.steps.length - 1;
@@ -482,21 +524,35 @@ function revealKanji(room, it) {
   const turn = room.players.get(run.turnPid);
   const a = room.cur.get(run.turnPid);
   const ok = !!a && s.acc.includes(norm(a.v));
+  if (ok) run.solved += 1;
+  else {
+    run.out.add(run.turnPid);
+    run.stepMisses.push({ name: turn ? turn.name : '-', text: a ? a.v : null });
+  }
+  const remaining = run.team.filter((pid) => !run.out.has(pid));
   const cleared = ok && last;
+  const retry = !ok && remaining.length > 0;
   for (const p of room.players.values()) {
     const mine = !!turn && p.id === turn.id;
-    const pts = (mine && ok ? 100 * it.mult : 0) + (cleared ? 200 * it.mult : 0);
+    const pts = (mine && ok ? 100 * it.mult : 0) + (cleared && remaining.includes(p.id) ? 200 * it.mult : 0);
     p.total += pts;
     p.last = { q: room.qIndex, ok: mine && ok, pts, answered: mine && !!a };
   }
-  run.results.push({ ok, name: turn ? turn.name : '' });
-  if (!ok) run.alive = false;
   room.reveal = {
-    kind: 'kanji', q: room.qIndex, step: room.step, steps: it.steps.length, show: s.show, ok, cleared, derailed: !ok,
-    more: run.alive && room.step + 1 < it.steps.length, given: a ? a.v : null, turnName: turn ? turn.name : '-',
-    results: run.results.map((x) => ({ ok: x.ok, name: x.name })),
+    kind: 'kanji', q: room.qIndex, step: room.step, steps: it.steps.length, ok, cleared, retry,
+    more: ok ? !last : retry, show: ok || !retry ? s.show : null, given: a ? a.v : null,
+    turnName: turn ? turn.name : '-', nextName: retry ? room.players.get(nextAlive(room, run.turnPid)).name : null,
+    solved: run.solved, left: remaining.length,
+    team: run.team.map((pid) => ({ pid, name: room.players.get(pid).name, out: run.out.has(pid) })),
   };
-  afterReveal(room, 5500);
+  afterReveal(room, retry ? 3800 : 5500);
+}
+
+function startRetry(room) {
+  clearTimers(room);
+  room.run.turnPid = nextAlive(room, room.run.turnPid);
+  room.cur = new Map();
+  beginTimer(room, curItem(room));
 }
 
 // ---- パーセントバルーン ----
@@ -546,11 +602,12 @@ function revealBalloon(room, it) {
 // ---- CPU(デモプレイや、ひとりでの動作確認用) ----
 function scheduleBots(room) {
   const it = curItem(room);
-  if (it.type === 'bomber') return botTurn(room);
+  if (it.type === 'bomber') return room.players.forEach((bot) => { if (bot.bot) botBomber(room, bot, room.bomber); });
   if (it.type === 'kanji') return botKanji(room);
   const limit = it.limitSec * 1000;
   for (const bot of room.players.values()) {
     if (!bot.bot) continue;
+    if (it.type === 'trocco' && !(bot.tr && bot.tr.alive)) continue;
     const delay = Math.min(limit * 0.85, 1500 + Math.random() * Math.min(limit * 0.6, 7000));
     room.botTimers.push(setTimeout(() => {
       if (room.phase !== 'question' || room.cur.has(bot.id)) return;
@@ -561,8 +618,7 @@ function scheduleBots(room) {
       else if (it.type === 'balloon') {
         const spread = 40 * (1.25 - bot.skill);
         v = Math.max(0, Math.min(100, Math.round(it.steps[room.step].value + (Math.random() + Math.random() - 1) * spread)));
-      }
-      else v = good ? it.show : '？？？';
+      } else v = good ? it.show : '？？？';
       room.cur.set(bot.id, { v, ms: delay });
       broadcast(room);
       maybeEarlyReveal(room);
@@ -570,20 +626,17 @@ function scheduleBots(room) {
   }
 }
 
-function botTurn(room) {
-  if (room.phase !== 'question') return;
+function botBomber(room, bot, b) {
   const it = curItem(room);
-  if (it.type !== 'bomber') return;
-  const b = room.bomber;
-  const bot = room.players.get(b.turnPid);
-  if (!bot || !bot.bot) return;
   room.botTimers.push(setTimeout(() => {
-    if (room.phase !== 'question' || room.bomber !== b || b.turnPid !== bot.id) return;
-    const unused = it.answers.filter((a, k) => !b.found.some((f) => f.idx === k));
-    const good = unused.length && Math.random() < bot.skill;
-    const r = bomberTry(room, bot, good ? pick(unused).show : '？？？');
-    if (r === 'ng') botTurn(room);
-  }, 1400 + Math.random() * 2200));
+    if (room.phase !== 'question' || room.bomber !== b) return;
+    const st = bomberState(room, bot.id);
+    if (st.done) return;
+    const unused = it.answers.filter((a, k) => !st.found.includes(k));
+    if (!unused.length) return;
+    bomberTry(room, bot, Math.random() < bot.skill + 0.1 ? pick(unused).show : '？？？');
+    botBomber(room, bot, b);
+  }, 2000 + Math.random() * 3500));
 }
 
 function botKanji(room) {
@@ -605,10 +658,14 @@ function botKanji(room) {
 function maybeEarlyReveal(room) {
   if (room.phase !== 'question') return;
   const it = curItem(room);
-  if (it.type === 'bomber') return;
   if (it.type === 'kanji') { if (room.cur.has(room.run.turnPid)) reveal(room); return; }
-  const online = connectedPlayers(room);
-  if (online.length && online.every((p) => room.cur.has(p.id))) reveal(room);
+  let who = connectedPlayers(room);
+  if (it.type === 'bomber') {
+    if (who.length && who.every((p) => (room.bomber.per.get(p.id) || {}).done)) reveal(room);
+    return;
+  }
+  if (it.type === 'trocco') who = who.filter((p) => p.tr && p.tr.alive);
+  if (who.length && who.every((p) => room.cur.has(p.id))) reveal(room);
 }
 
 function closeRoom(room) {
@@ -1106,6 +1163,57 @@ input[type=range] { width: 100%; accent-color: var(--gold); height: 36px; }
 label.inline { display: flex; align-items: center; gap: 8px; color: var(--ink); }
 label.inline input { width: 7ch; }
 .row > select { flex: 1 1 200px; }
+
+/* ---- トロッコ: 乗っている視点 ---- */
+.povbox { overflow: hidden; border-radius: 12px; border: 2px solid var(--line); background: #0b1238; }
+.pov { width: 100%; height: auto; display: block; }
+.pov .world { transform-box: view-box; transform-origin: 300px 170px; }
+.pov.go0 .world { transform-origin: 150px 138px; animation: goL 1.1s ease-in forwards; }
+.pov.go1 .world { transform-origin: 450px 138px; animation: goR 1.1s ease-in forwards; }
+@keyframes goL { to { transform: translate(150px, 32px) scale(1.9); } }
+@keyframes goR { to { transform: translate(-150px, 32px) scale(1.9); } }
+.pov.derail { transform-origin: 50% 95%; animation: tilt .55s 1.15s ease-in forwards; }
+@keyframes tilt { to { transform: rotate(16deg) translateY(10px); filter: saturate(.4) brightness(.7); } }
+.pov .msg { opacity: 0; }
+.pov.safe .msg.good { animation: fadein .3s 1.15s forwards; }
+.pov.derail .msg.bad { animation: fadein .3s 1.3s forwards; }
+@keyframes fadein { to { opacity: 1; } }
+.pov .sign.ok rect { stroke: var(--ok); stroke-width: 6; }
+.pov .sign.ng { opacity: .45; }
+.dots.wide li { width: auto; min-width: 44px; padding: 0 10px; border-radius: 22px; }
+
+/* ---- パーセントバルーン: 気球に乗って ---- */
+svg.ride { background: linear-gradient(#1b3fbf, #7fa6ff); width: 100%; height: auto; max-height: min(44vh, 340px); display: block; margin: 0 auto; border-radius: 12px; border: 2px solid var(--line); }
+.rig { transform: translateY(var(--to)); animation: sink 1.1s ease-out both; }
+@keyframes sink { from { transform: translateY(var(--from)); } to { transform: translateY(var(--to)); } }
+.rb { stroke: rgba(0, 0, 0, .28); stroke-width: 1; }
+.rb0 { fill: var(--c0); } .rb1 { fill: var(--c1); } .rb2 { fill: var(--c2); } .rb3 { fill: var(--c3); }
+.rb.pop { transform-box: fill-box; transform-origin: center; animation: burst .7s var(--d) ease-in both; }
+.rb.new { transform-box: fill-box; transform-origin: center; animation: pop .5s var(--d) both; }
+
+/* ---- ボンバー(個人戦)の進み具合 ---- */
+.prog { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; }
+.prog li { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; min-width: 0; }
+.prog li.done { border-color: var(--ok); }
+.prog .nm { overflow-wrap: anywhere; font-weight: 700; }
+.prog .pips { display: inline-flex; gap: 3px; }
+.prog .pips i { width: 10px; height: 10px; border-radius: 50%; background: #091342; border: 1px solid var(--line); }
+.prog .pips i.on { background: var(--gold); border-color: var(--gold); }
+.prog b { font-variant-numeric: tabular-nums; }
+.missed span.got { border-color: var(--ok); background: rgba(47, 210, 122, .14); }
+.missed small { color: var(--mute); margin-left: 6px; }
+
+/* ---- 漢字(5人チーム) ---- */
+.team { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px; }
+.team li { display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto; column-gap: 8px; align-items: center; background: var(--panel); border: 2px solid var(--line); border-radius: 10px; padding: 6px 10px; min-width: 0; }
+.team .no { grid-row: 1 / 3; font-family: var(--disp); color: var(--gold); font-size: 1.3rem; }
+.team .nm { font-weight: 900; overflow-wrap: anywhere; }
+.team .st { font-size: .75rem; color: var(--mute); }
+.team li.now { border-color: var(--gold); background: #1a2c78; }
+.team li.now .st { color: var(--gold); font-weight: 900; }
+.team li.out { opacity: .45; }
+.team li.out .nm { text-decoration: line-through; }
+.team li.me { box-shadow: 0 0 0 2px #fff inset; }
 `;
 
 // ブラウザ側のコード。関数のまま書いておき、配信時に文字列化して送る(サーバー側では実行されない)。
@@ -1251,12 +1359,12 @@ ${S.quizzes.length ? `<ul class="qlist">${list}</ul>` : '<div class="panel"><p c
 <div><label for="a${i}">正解（別解は / で区切る）</label><input id="a${i}" type="text" data-f="answers" data-qi="${i}" value="${esc(q.answers)}" placeholder="例：365/365日" maxlength="200"></div>
 <p class="hint">ひらがな・カタカナ、全角・半角、大文字・小文字、空白の違いは同じ扱いになります。</p>`;
     } else if (q.type === 'bomber') {
-      body = `<p class="hint">答えが5つ以上あるお題を出し、参加者が順番に1つずつ答えます。正解すると次の人へ、時間切れで爆発します。</p>
+      body = `<p class="hint">個人戦：答えが複数あるお題に、全員が同時に自分のペースで答えます。必要数を言えたらクリア。時間切れで爆発（言えた分だけ得点）。</p>
 <div><label for="t${i}">お題</label><textarea id="t${i}" data-f="text" data-qi="${i}" maxlength="120" placeholder="例：虹の色を答えよ">${esc(q.text)}</textarea></div>
 <div><label for="a${i}">答えの一覧（1行に1つ、別解は / で区切る）</label><textarea id="a${i}" data-f="answers" data-qi="${i}" rows="6" placeholder="赤/あか/レッド&#10;橙/だいだい/オレンジ&#10;黄/きいろ/イエロー">${esc(q.answers)}</textarea></div>
 <div class="meta"><label for="n${i}">クリアに必要な正解数 <select id="n${i}" data-f="need" data-qi="${i}">${[3, 4, 5, 6, 7, 8, 9, 10].map((s) => `<option value="${s}" ${q.need === s ? 'selected' : ''}>${s}個</option>`).join('')}</select></label></div>`;
     } else if (q.type === 'trocco') {
-      body = `<p class="hint">二択を最大5問。全員で左右どちらかを選び、多数派が正解ならトロッコが進みます。間違えるか同数だと脱線して終了です。</p>
+      body = `<p class="hint">個人戦：全員が自分のトロッコに乗って進みます。分かれ道で左右を選び、間違えた人はその場で脱線して観戦になります。正解を左右ばらばらにしておくのがおすすめです。</p>
 <div><label for="t${i}">タイトル</label><input id="t${i}" type="text" data-f="text" data-qi="${i}" value="${esc(q.text)}" maxlength="40"></div>
 <div class="steps">${q.steps.map((s, k) => `<div class="step">
   <div class="top"><span class="qn">${k + 1}問目</span><button class="btn danger" data-act="rmStep" data-qi="${i}" data-si="${k}" ${q.steps.length <= 1 ? 'disabled' : ''}>削除</button></div>
@@ -1267,7 +1375,7 @@ ${S.quizzes.length ? `<ul class="qlist">${list}</ul>` : '<div class="panel"><p c
   </div></div>`).join('')}</div>
 <button class="btn" data-act="addStep" data-qi="${i}" ${q.steps.length >= 5 ? 'disabled' : ''}>＋ 二択問題を追加</button>`;
     } else if (q.type === 'kanji') {
-      body = `<p class="hint">参加者が順番に1問ずつ答えます（読み・書き取りどちらも可）。1問でも間違えるとそこで終了、全問正解でボーナスです。</p>
+      body = `<p class="hint">チーム戦：参加者から5人のチームを選び、順番に1問ずつ答えます（読み・書き取りどちらも可）。間違えた人は交代して退場し、次の人が同じ問題に挑戦。全員ミスか全問正解で終了です。</p>
 <div><label for="t${i}">タイトル</label><input id="t${i}" type="text" data-f="text" data-qi="${i}" value="${esc(q.text)}" maxlength="40"></div>
 <div class="steps">${q.steps.map((s, k) => `<div class="step">
   <div class="top"><span class="qn">${k + 1}問目</span><button class="btn danger" data-act="rmStep" data-qi="${i}" data-si="${k}" ${q.steps.length <= 1 ? 'disabled' : ''}>削除</button></div>
@@ -1276,7 +1384,7 @@ ${S.quizzes.length ? `<ul class="qlist">${list}</ul>` : '<div class="panel"><p c
 </div>`).join('')}</div>
 <button class="btn" data-act="addStep" data-qi="${i}" ${q.steps.length >= 5 ? 'disabled' : ''}>＋ 問題を追加</button>`;
     } else {
-      body = `<p class="hint">全員が％を予想します。みんなの予想の中央値が正解からずれた分（1％につき1個）だけ、100個の風船が割れます。ぴったりなら風船が10個増えます。</p>
+      body = `<p class="hint">みんなで同じ気球に乗り、％を予想します。予想の中央値が正解からずれた分（1％につき1個）だけ風船が割れて、気球が下がります。ぴったりなら風船が10個増えます。</p>
 <div><label for="t${i}">タイトル</label><input id="t${i}" type="text" data-f="text" data-qi="${i}" value="${esc(q.text)}" maxlength="40"></div>
 <div class="steps">${q.steps.map((s, k) => `<div class="step">
   <div class="top"><span class="qn">${k + 1}問目</span><button class="btn danger" data-act="rmStep" data-qi="${i}" data-si="${k}" ${q.steps.length <= 1 ? 'disabled' : ''}>削除</button></div>
@@ -1349,92 +1457,180 @@ ${d.questions.map(vQuestionEditor).join('')}
     return `<div class="dist">${r.dist.map((n, i) => `<div class="d c${i} ${r.correct === i ? 'right' : ''}"><span class="L">${LETTERS[i]}</span><span class="track"><i style="width:${Math.round((n / max) * 100)}%"></i></span><span class="n">${n}</span></div>`).join('')}</div>`;
   }
   const BOMB_SVG = '<svg class="bomb" viewBox="0 0 120 120" aria-hidden="true"><circle cx="58" cy="72" r="38" fill="#12172e" stroke="#5b6bb5" stroke-width="3"/><circle cx="45" cy="58" r="8" fill="#fff" opacity=".18"/><rect x="50" y="26" width="16" height="12" rx="3" fill="#7b86b6"/><path d="M58 26 C58 14 74 14 80 6" stroke="#c9b27a" fill="none" stroke-width="4"/><circle class="spark" cx="80" cy="6" r="6" fill="#ffc21a"/></svg>';
-  function slotsHTML(q) {
-    return `<div class="slots">${Array.from({ length: q.need }, (_, i) => (q.found[i]
-      ? `<div class="slot on"><span><b>${esc(q.found[i].show)}</b><small>${esc(q.found[i].by)}</small></span></div>`
-      : `<div class="slot">${i + 1}</div>`)).join('')}</div>`;
-  }
-  const wrongsHTML = (q) => (q.wrongs.length ? `<ul class="wrongs" aria-label="おしい回答">${q.wrongs.map((w) => `<li>${esc(w.name)}：${esc(w.text)}</li>`).join('')}</ul>` : '');
-  function trackSVG(n, from, to, derail) {
-    const x = (i) => 40 + (i * 520) / n;
-    let s = `<svg class="track${derail ? ' derail' : ''}" viewBox="0 0 600 130" role="img" aria-label="トロッコの進行">`;
-    s += '<line x1="16" y1="98" x2="584" y2="98" stroke="#8aa0ff" stroke-width="5" stroke-linecap="round"/>';
-    for (let i = 0; i <= n; i++) {
-      s += `<line x1="${x(i)}" y1="98" x2="${x(i)}" y2="112" stroke="#8aa0ff" stroke-width="5"/>`;
-      s += `<circle cx="${x(i)}" cy="120" r="5" fill="${i <= Math.max(from, to) ? '#ffc21a' : '#3a57c9'}"/>`;
+  const fit = (t, w, max) => Math.max(9, Math.min(max, Math.floor(w / Math.max(1, String(t).length))));
+  const dotsHTML = (list, n) => `<ol class="dots" aria-label="進行">${Array.from({ length: n }, (_, i) => `<li class="${list[i] ? (list[i].ok ? 'ok' : 'ng') : ''}">${list[i] ? (list[i].ok ? '○' : '×') : i + 1}</li>`).join('')}</ol>`;
+
+  // ---- ファイブボンバー(個人戦) ----
+  function bomberLive(v) {
+    const q = v.question;
+    if (S.mode === 'host') {
+      return `<ul class="prog">${q.progress.map((p) => `<li class="${p.done ? 'done' : ''}"><span class="nm">${esc(p.name)}</span><span class="pips">${Array.from({ length: q.need }, (_, i) => `<i class="${i < p.n ? 'on' : ''}"></i>`).join('')}</span><b>${p.n}/${q.need}</b></li>`).join('')}</ul>`;
     }
-    s += `<text x="${x(n)}" y="30" text-anchor="middle" fill="#ffc21a" font-size="22" font-weight="900" font-family="sans-serif">GOAL</text>`;
-    s += `<line x1="${x(n)}" y1="36" x2="${x(n)}" y2="96" stroke="#ffc21a" stroke-width="3" stroke-dasharray="5 5"/>`;
-    s += `<g class="cart" style="--from:${x(from)}px;--to:${x(to)}px"><g class="body"><rect x="-28" y="62" width="56" height="28" rx="6" fill="#ffc21a"/><rect x="-28" y="62" width="56" height="7" rx="3" fill="#e59b00"/><circle cx="-15" cy="94" r="8" fill="#12172e" stroke="#fff" stroke-width="2"/><circle cx="15" cy="94" r="8" fill="#12172e" stroke="#fff" stroke-width="2"/></g></g></svg>`;
-    return s;
+    const b = v.me && v.me.bomb;
+    const found = b ? b.found : [];
+    return `<div class="slots">${Array.from({ length: q.need }, (_, i) => (found[i]
+      ? `<div class="slot on"><span><b>${esc(found[i].show)}</b></span></div>`
+      : `<div class="slot">${i + 1}</div>`)).join('')}</div>
+${b && b.wrongs.length ? `<ul class="wrongs" aria-label="ちがった答え">${b.wrongs.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+${b && b.done ? '<p class="boom good sm">クリア！ ほかの人を待っています</p>' : ''}`;
   }
-  // 二択の左右パネル。left=青 / right=赤。mode: static(ホスト) | pick(参加者) | result(答え合わせ)
-  function duelHTML(q, mode, extra) {
-    const names = ['左', '右'];
+  function bomberResult(v) {
+    const r = v.reveal;
+    const mine = new Set(v.me && v.me.bomb ? v.me.bomb.found.map((f) => f.idx) : []);
+    return `<div class="boom ${r.clearedN ? 'good' : 'bad'}">${r.clearedN ? 'CLEAR!' : 'BOOM!'}</div>
+<p class="center"><b class="goldtxt">${r.clearedN}</b> / ${r.players}人がクリア（${r.need}個で成功）</p>
+<h3>答えの一覧${S.mode === 'host' ? '（言えた人数）' : '（✓はあなたが言えた答え）'}</h3>
+<div class="missed">${r.answers.map((a, i) => `<span class="${mine.has(i) ? 'got' : ''}">${mine.has(i) ? '✓ ' : ''}${esc(a.show)}${S.mode === 'host' ? `<small>${a.n}人</small>` : ''}</span>`).join('')}</div>`;
+  }
+
+  // ---- トロッコアドベンチャー(個人戦・乗っている視点) ----
+  // o = { go: 0|1|null(進む側), ok: 正誤, mark: 0|1|null(正解の側) }
+  function povSVG(q, o) {
+    const hasMark = o.mark === 0 || o.mark === 1;
+    const sign = (side, x) => {
+      const t = q.choices[side];
+      const cls = hasMark ? (o.mark === side ? ' ok' : ' ng') : '';
+      const col = side === 0 ? '#2f7bf0' : '#e5384f';
+      const cx = x + 90;
+      return `<g class="sign${cls}"><text x="${cx}" y="44" text-anchor="middle" font-size="15" font-weight="900" fill="#a9b8ee" font-family="sans-serif">${side ? '右' : '左'}</text>
+<rect x="${x}" y="52" width="180" height="56" rx="10" fill="${col}" stroke="#fff" stroke-width="3"/>
+<text x="${cx}" y="87" text-anchor="middle" font-size="${fit(t, 160, 20)}" font-weight="900" fill="#fff" font-family="sans-serif">${esc(t)}</text>
+<line x1="${cx}" y1="108" x2="${cx}" y2="150" stroke="#8aa0ff" stroke-width="5"/></g>`;
+    };
+    const hw = (y) => 14 + (y - 200) * 0.65;
+    let sl = '';
+    for (let y = 338; y > 204; y -= Math.max(7, (y - 196) * 0.17)) {
+      const w = hw(y) * 1.28;
+      sl += `<line x1="${300 - w}" y1="${y}" x2="${300 + w}" y2="${y}" stroke="#7a5a30" stroke-width="${2 + (y - 200) / 18}"/>`;
+    }
+    const branch = (sx) => {
+      const A = [[300 + sx * 14, 200], [300 + sx * 166, 138]];
+      const B = [[300, 200], [300 + sx * 150, 138]];
+      let h = `<line x1="${A[0][0]}" y1="${A[0][1]}" x2="${A[1][0]}" y2="${A[1][1]}" stroke="#c9d2ff" stroke-width="5"/><line x1="${B[0][0]}" y1="${B[0][1]}" x2="${B[1][0]}" y2="${B[1][1]}" stroke="#c9d2ff" stroke-width="5"/>`;
+      [0.18, 0.4, 0.62, 0.82].forEach((t) => {
+        const ax = A[0][0] + (A[1][0] - A[0][0]) * t; const ay = A[0][1] + (A[1][1] - A[0][1]) * t;
+        const bx = B[0][0] + (B[1][0] - B[0][0]) * t; const by = B[0][1] + (B[1][1] - B[0][1]) * t;
+        h += `<line x1="${ax - sx * 5}" y1="${ay}" x2="${bx + sx * 5}" y2="${by}" stroke="#7a5a30" stroke-width="${4 - t * 2.4}"/>`;
+      });
+      if (hasMark && o.mark !== (sx < 0 ? 0 : 1)) {
+        const ex = 300 + sx * 158;
+        h += `<path d="M${ex - 14} 120 L${ex + 14} 150 M${ex + 14} 120 L${ex - 14} 150" stroke="#ff5a6e" stroke-width="7" stroke-linecap="round"/>`;
+      }
+      return h;
+    };
+    const cls = ['pov'];
+    if (o.go === 0 || o.go === 1) cls.push('go' + o.go, o.ok ? 'safe' : 'derail');
+    return `<div class="povbox"><svg class="${cls.join(' ')}" viewBox="0 0 600 340" role="img" aria-label="トロッコの視点。左右の分かれ道">
+<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#050a26"/><stop offset="1" stop-color="#27409e"/></linearGradient></defs>
+<g class="world"><rect x="-200" y="-100" width="1000" height="232" fill="url(#sky)"/><rect x="-200" y="130" width="1000" height="300" fill="#121a45"/>
+<path d="M-40 132 L60 96 L130 126 L210 88 L300 128 L390 92 L470 124 L540 98 L640 132Z" fill="#0c1438"/>
+${sl}<line x1="195" y1="340" x2="286" y2="200" stroke="#c9d2ff" stroke-width="7"/><line x1="405" y1="340" x2="314" y2="200" stroke="#c9d2ff" stroke-width="7"/>
+${branch(-1)}${branch(1)}${sign(0, 12)}${sign(1, 408)}</g>
+<path d="M0 340 L0 306 Q300 272 600 306 L600 340Z" fill="#1a2250" stroke="#ffc21a" stroke-width="4"/>
+<text class="msg good" x="300" y="236" text-anchor="middle" font-size="58" font-weight="900" fill="#ffc21a" font-family="sans-serif">SAFE!</text>
+<text class="msg bad" x="300" y="236" text-anchor="middle" font-size="58" font-weight="900" fill="#ff5a6e" font-family="sans-serif">脱線！</text></svg></div>`;
+  }
+  // 左右の選択ボタン/表示。mode: pick(参加者) | chosen(選択後) | host(ホストの途中経過) | result(答え合わせ)
+  function duelHTML(q, mode, x) {
     const cc = ['c1', 'c0'];
     return `<div class="duel">${[0, 1].map((i) => {
-      const cnt = mode === 'result' ? [extra.l, extra.r][i] : [q.votes.l, q.votes.r][i];
-      const inner = `<span class="lab">${names[i]}：${esc(q.choices[i])}</span><span class="cnt" id="${i ? 'vr' : 'vl'}">${cnt}</span><span class="vbar"><i id="${i ? 'br' : 'bl'}"></i></span>`;
-      if (mode === 'pick') return `<button class="side live ${cc[i]}" data-act="pick" data-i="${i}">${inner}</button>`;
-      const cls = mode === 'result' ? (extra.correct === i ? 'right' : 'dim') : extra && extra.mine === i ? 'pick' : extra && extra.mine !== null && extra.mine !== undefined ? 'dim' : '';
-      return `<div class="side ${cc[i]} ${cls}">${inner}</div>`;
+      const label = `<span class="lab">${i ? '右' : '左'}：${esc(q.choices[i])}</span>`;
+      if (mode === 'pick') return `<button class="side live ${cc[i]}" data-act="pick" data-i="${i}">${label}</button>`;
+      if (mode === 'chosen') return `<div class="side ${cc[i]} ${x.mine === i ? 'pick' : 'dim'}">${label}</div>`;
+      const cnt = mode === 'result' ? [x.l, x.r][i] : [q.votes.l, q.votes.r][i];
+      const cls = mode === 'result' ? (x.correct === i ? 'right' : 'dim') : '';
+      return `<div class="side ${cc[i]} ${cls}">${label}<span class="cnt" id="${i ? 'vr' : 'vl'}">${cnt}</span><span class="vbar"><i id="${i ? 'br' : 'bl'}"></i></span></div>`;
     }).join('')}</div>`;
   }
-  function balloonsHTML(before, after, mini) {
-    const N = Math.max(100, before, after);
-    let h = '';
-    for (let i = 0; i < N; i++) {
-      const st = i < Math.min(before, after) ? 'on' : i < before ? 'pop' : i < after ? 'new' : 'off';
-      h += `<i class="bl b${i % 4} ${st}" style="--d:${((i * 37) % 60) / 100}s"></i>`;
-    }
-    return `<div class="balloons${mini ? ' mini' : ''}" role="img" aria-label="風船 ${after}個">${h}</div>`;
+  const survHTML = (results, n) => `<ol class="dots wide" aria-label="生き残り">${Array.from({ length: n }, (_, i) => `<li class="${results[i] ? 'ok' : ''}">${results[i] ? results[i].n + '人' : i + 1}</li>`).join('')}</ol>`;
+  const histDots = (tr, n) => dotsHTML(((tr && tr.hist) || []).map((ok) => ({ ok })), n);
+  function troccoResultHost(v) {
+    const r = v.reveal;
+    const q = v.question;
+    return `${povSVG(q, { mark: r.correct })}
+<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>${duelHTML(q, 'result', r)}
+<p class="center">セーフ <b class="goldtxt">${r.survived}</b>人 ／ 脱線 <b class="goldtxt">${r.derailed}</b>人（乗車 ${r.riders}人）</p>
+<h3>生き残り</h3>${survHTML(r.results, r.steps)}`;
   }
-  const dotsHTML = (results, n) => `<ol class="dots" aria-label="進行">${Array.from({ length: n }, (_, i) => `<li class="${results[i] ? (results[i].ok ? 'ok' : 'ng') : ''}">${results[i] ? (results[i].ok ? '○' : '×') : i + 1}</li>`).join('')}</ol>`;
+  function troccoResultPlayer(v) {
+    const r = v.reveal;
+    const q = v.question;
+    const tr = v.me && v.me.tr;
+    const rode = !!tr && tr.hist.length === r.step + 1;
+    const good = rode && tr.hist[r.step];
+    const msg = !rode ? '観戦中' : good ? (r.cleared ? 'ゴール！ 全問クリア！' : 'セーフ！ 次の分かれ道へ') : '脱線！ ここまで';
+    return `${rode ? povSVG(q, { go: v.me.v, ok: good, mark: r.correct }) : povSVG(q, { mark: r.correct })}
+<p class="boom ${!rode ? '' : good ? 'good' : 'bad'} sm">${msg}</p>
+<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>
+<p class="center">セーフ <b class="goldtxt">${r.survived}</b>人 ／ 乗車 ${r.riders}人</p>${histDots(tr, r.steps)}`;
+  }
+
+  // ---- ファイブツアーズ(漢字・5人チーム) ----
+  const solvedDots = (n, steps) => dotsHTML(Array.from({ length: n }, () => ({ ok: true })), steps);
+  function teamHTML(team, turnPid, meId) {
+    return `<ul class="team">${team.map((t, i) => `<li class="${t.out ? 'out' : ''} ${t.pid === turnPid ? 'now' : ''} ${t.pid === meId ? 'me' : ''}"><span class="no">${i + 1}</span><span class="nm">${esc(t.name)}</span><span class="st">${t.out ? '交代' : t.pid === turnPid ? '挑戦中' : '待機'}</span></li>`).join('')}</ul>`;
+  }
+  const missesHTML = (q) => (q.misses.length ? `<ul class="wrongs" aria-label="この問題のミス">${q.misses.map((m) => `<li>${esc(m.name)}：${m.text === null ? '時間切れ' : esc(m.text)}</li>`).join('')}</ul>` : '');
   function kanjiResult(v) {
     const r = v.reveal;
-    const msg = r.cleared ? '全問クリア！' : r.ok ? '正解！' : '不正解… ここで終了';
-    return `${dotsHTML(r.results, r.steps)}<p class="boom ${r.ok ? 'good' : 'bad'} sm">${msg}</p>
+    const msg = r.cleared ? '全問クリア！' : r.ok ? '正解！' : r.retry ? `不正解… ${esc(r.turnName)}さんは交代！` : '全員ミス… ここで終了';
+    return `${solvedDots(r.solved, r.steps)}<p class="boom ${r.ok ? 'good' : 'bad'} sm">${msg}</p>
 <p class="center">挑戦者：<b>${esc(r.turnName)}</b>${r.given !== null ? `　回答：「${esc(r.given)}」` : '　（時間切れ）'}</p>
-<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>`;
+${r.show !== null ? `<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>` : `<p class="center turn">次は <b>${esc(r.nextName)}</b> さんが同じ問題に挑戦！</p>`}
+${teamHTML(r.team, null, S.pid)}`;
+  }
+
+  // ---- パーセントバルーン(気球に乗って) ----
+  const RIDE_PTS = (() => {
+    const pts = [];
+    for (let j = -9; j <= 9; j++) for (let i = -11; i <= 11; i++) {
+      const x = (i + (j & 1 ? 0.5 : 0)) * 17;
+      const y = j * 14.7;
+      pts.push({ x, y, d: Math.hypot(x, y * 1.15) });
+    }
+    return pts.sort((a, b) => a.d - b.d).slice(0, 170);
+  })();
+  function rideSVG(before, after) {
+    const N = Math.max(before, after);
+    const sink = (n) => Math.round((1 - Math.max(0, Math.min(100, n)) / 100) * 70);
+    let bl = '';
+    let bottom = 0;
+    for (let k = 0; k < N; k++) {
+      const p = RIDE_PTS[k];
+      const st = k < Math.min(before, after) ? '' : k < before ? ' pop' : ' new';
+      if (k < Math.min(before, after) && 118 + p.y > bottom) bottom = 118 + p.y;
+      bl += `<circle class="rb rb${k % 4}${st}" style="--d:${((k * 37) % 60) / 100}s" cx="${(200 + p.x).toFixed(1)}" cy="${(118 + p.y).toFixed(1)}" r="8.6"/>`;
+    }
+    bottom = bottom || 150;
+    const top = 268;
+    let strings = '';
+    [-40, -20, 0, 20, 40].forEach((dx) => { strings += `<line x1="${200 + dx}" y1="${bottom}" x2="${200 + dx * 0.45}" y2="${top}" stroke="#c9b27a" stroke-width="1.4"/>`; });
+    const crash = after <= 0;
+    return `<svg class="ride" viewBox="0 0 400 400" role="img" aria-label="気球に乗っています。風船 ${after}個">
+<defs><linearGradient id="rsky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b3fbf"/><stop offset="1" stop-color="#7fa6ff"/></linearGradient></defs>
+<rect width="400" height="400" fill="url(#rsky)"/><circle cx="70" cy="300" r="26" fill="#fff" opacity=".16"/><circle cx="105" cy="308" r="32" fill="#fff" opacity=".16"/><circle cx="330" cy="250" r="24" fill="#fff" opacity=".14"/><circle cx="362" cy="258" r="30" fill="#fff" opacity=".14"/>
+<path d="M0 382 Q90 350 200 372 T400 366 L400 400 L0 400Z" fill="#1c6b46"/>
+<g class="rig" style="--from:${sink(before)}px;--to:${sink(after)}px">${strings}${bl}
+<rect x="172" y="${top}" width="56" height="34" rx="4" fill="#b07a3c" stroke="#5b3a14" stroke-width="3"/><path d="M172 ${top + 12} H228 M172 ${top + 24} H228" stroke="#5b3a14" stroke-width="2" opacity=".6"/>
+<circle cx="186" cy="${top - 2}" r="7" fill="#f2c9a0"/><circle cx="200" cy="${top - 4}" r="7" fill="#e8b88a"/><circle cx="214" cy="${top - 2}" r="7" fill="#f2c9a0"/></g>
+${crash ? '<text x="200" y="210" text-anchor="middle" font-size="40" font-weight="900" fill="#ff5a6e" font-family="sans-serif">墜落…</text>' : ''}</svg>`;
   }
   function balloonResult(v) {
     const r = v.reveal;
     const msg = r.derailed ? '風船がなくなった…' : r.median === null ? '誰も答えなかった… 風船が30個割れた' : r.exact ? 'ぴったり！ 風船が10個増える！' : `ずれは${r.err}％ → 風船が${r.popped}個割れた`;
     return `<div class="ans"><span class="mute">正解</span><b>${r.truth}％</b></div>
 <p class="center">みんなの予想（中央値）：<b>${r.median === null ? '-' : r.median + '％'}</b></p>
-<p class="boom ${r.derailed ? 'bad' : 'good'} sm">${msg}</p>${balloonsHTML(r.before, r.after)}
-<p class="center">のこり <b class="goldtxt">${r.after}</b>個${r.cleared ? '　クリア！' : ''}</p>
+<p class="boom ${r.derailed ? 'bad' : 'good'} sm">${msg}</p>${rideSVG(r.before, r.after)}
+<p class="center">のこり <b class="goldtxt">${r.after}</b>個${r.cleared ? '　無事に着陸！' : ''}</p>
 ${r.guesses.length ? `<h3>予想が近かった順</h3><ol class="lb">${r.guesses.map((g, i) => `<li><span class="rk">${i + 1}</span><span class="nm">${esc(g.name)}</span><span class="pt">${g.v}％<span class="gain">${g.err === 0 ? 'ぴったり' : '±' + g.err}</span></span></li>`).join('')}</ol>` : ''}`;
   }
+
   const hostBar = () => `<div class="bar"><span class="chip">ホスト</span><span class="code-s">コード ${esc(S.v.code)}</span><button class="ghost" data-act="closeRoom">${S.armClose ? '本当に終了する' : 'ルームを終了'}</button></div>`;
   const playBar = () => `<div class="bar"><span class="chip">${esc(S.name)}</span>${S.v.auto ? '<span class="chip">デモ</span>' : `<span class="code-s">コード ${esc(S.v.code)}</span>`}<button class="ghost" data-act="leave">${S.v.auto ? 'やめる' : '退出'}</button></div>`;
   const chipsHTML = (v) => `<ul class="chips">${v.players.map((p) => `<li>${esc(p.name)}${p.bot ? '<span class="cpu">CPU</span>' : ''}</li>`).join('')}</ul>`;
-  const nextLabel = (v) => {
-    const q = v.question;
-    if (v.reveal.more) return '次の問題へ';
-    return v.qIndex + 1 >= v.total ? '最終結果へ' : '次のステージへ';
-  };
-
-  function headline(v) {
-    const r = v.reveal;
-    if (r.kind === 'bomber') return `<div class="boom ${r.success ? 'good' : 'bad'}">${r.success ? 'CLEAR!' : 'BOOM!'}</div>`;
-    return '';
-  }
-  function troccoResult(v) {
-    const r = v.reveal;
-    const q = v.question;
-    const from = r.step;
-    const to = r.ok ? r.step + 1 : r.step;
-    const msg = r.cleared ? 'ゴール！ 全問クリア！' : r.ok ? '正解！ トロッコが進みます' : r.majority === null ? '同数で決まらず… トロッコが動けません' : '不正解… 脱線！';
-    return `${trackSVG(r.steps, from, to, r.derailed)}<p class="boom ${r.ok ? 'good' : 'bad'} sm">${msg}</p>
-${duelHTML(q, 'result', r)}`;
-  }
-  function bomberResult(v) {
-    const r = v.reveal;
-    const q = v.question;
-    return `${headline(v)}<h3>出た答え（${q.found.length}/${r.need}）</h3>${slotsHTML({ need: Math.max(r.need, q.found.length), found: q.found })}
-${r.missed.length ? `<h3>出なかった答え</h3><div class="missed">${r.missed.map((s) => `<span>${esc(s)}</span>`).join('')}</div>` : ''}`;
-  }
+  const nextLabel = (v) => (v.reveal.more ? '次の問題へ' : v.qIndex + 1 >= v.total ? '最終結果へ' : '次のステージへ');
+  const answerBox = (ph) => `<div class="answer-row live"><input id="ans" type="text" maxlength="60" autocomplete="off" placeholder="${ph || '答えを入力'}" aria-label="答え"><button class="btn gold" data-act="sendText">答える</button></div>`;
+  const bombRow = (q, cls) => `<div class="bombrow"><div class="bombwrap" id="bombwrap">${BOMB_SVG}</div><h1 class="qtext${cls}">${esc(q.text)}</h1></div>`;
 
   // ---------- 画面: ホスト ----------
   function vHost() {
@@ -1450,39 +1646,37 @@ ${v.players.length ? chipsHTML(v) : '<p class="hint">まだ誰も参加してい
 <button class="btn" data-act="addbot">CPUを追加（動作確認・人数合わせ）</button></section>`;
     }
     if (v.phase === 'question') {
+      const head = `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>`;
       if (q.type === 'bomber') {
-        return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>
-<div class="bombrow"><div class="bombwrap" id="bombwrap">${BOMB_SVG}</div><h1 class="qtext">${esc(q.text)}</h1></div>
-${slotsHTML(q)}<p class="turn">いまの回答者：<b>${q.turn ? esc(q.turn.name) : '-'}</b></p>${wrongsHTML(q)}
-<div class="row"><button class="btn" data-act="pass">次の人へ（離席のとき）</button><button class="btn danger" data-act="reveal">爆発させる（終了）</button></div>`;
+        return `${head}${bombRow(q, '')}<p class="center mute">全員が同時に挑戦！ ${q.need}個答えるとクリア</p><div id="live">${bomberLive(v)}</div>
+<div class="row"><button class="btn danger" data-act="reveal">爆発させる（終了）</button></div>`;
       }
       if (q.type === 'trocco') {
-        return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>
-${trackSVG(q.steps, q.results.length, q.results.length, false)}<h1 class="qtext">${esc(q.text)}</h1>${duelHTML(q, 'static', null)}
+        return `${head}${povSVG(q, {})}<h1 class="qtext sm">${esc(q.text)}</h1>${duelHTML(q, 'host')}
 <div class="row"><span class="chip" id="acount"></span><button class="btn gold" data-act="reveal">締め切って判定</button></div>`;
       }
       if (q.type === 'kanji') {
-        return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>${dotsHTML(q.results, q.steps)}
-<p class="turn">挑戦者：<b>${q.turn ? esc(q.turn.name) : '-'}</b>　（1問でも間違えると終了）</p><h1 class="qtext">${esc(q.text)}</h1>
-<div class="row"><button class="btn" data-act="pass">次の人へ（離席のとき）</button><button class="btn gold" data-act="reveal">締め切って判定</button></div>`;
+        return `${head}${solvedDots(q.solved, q.steps)}${teamHTML(q.team, q.turn && q.turn.pid, null)}<h1 class="qtext">${esc(q.text)}</h1>${missesHTML(q)}
+<div class="row"><button class="btn" data-act="pass">時間切れにして交代</button><button class="btn gold" data-act="reveal">判定</button></div>`;
       }
       if (q.type === 'balloon') {
-        return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div><h1 class="qtext">${esc(q.text)}</h1>
-<p class="center mute">のこりの風船 <b class="goldtxt">${q.balloons}</b>個　（みんなの予想の中央値で判定）</p>${balloonsHTML(q.balloons, q.balloons, true)}
+        return `${head}<h1 class="qtext">${esc(q.text)}</h1>
+<p class="center mute">のこりの風船 <b class="goldtxt">${q.balloons}</b>個　（みんなの予想の中央値で判定）</p>${rideSVG(q.balloons, q.balloons)}
 <div class="row"><span class="chip" id="acount"></span><button class="btn gold" data-act="reveal">締め切って判定</button></div>`;
       }
-      return `${hostBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div><h1 class="qtext">${esc(q.text)}</h1>
+      return `${head}<h1 class="qtext">${esc(q.text)}</h1>
 ${q.type === 'choice' ? choicesStatic(q, null) : '<p class="hint center">入力式：みんなの端末に回答欄が出ています</p>'}
 <div class="row"><span class="chip" id="acount"></span><button class="btn gold" data-act="reveal">締め切って答え合わせ</button></div>`;
     }
     if (v.phase === 'reveal') {
       const r = v.reveal;
+      const t = `<h2 class="qtext sm">${esc(q.text)}</h2>`;
       let main;
-      if (r.kind === 'bomber') main = `<h2 class="qtext sm">${esc(q.text)}</h2>${bomberResult(v)}`;
-      else if (r.kind === 'trocco') main = `<h2 class="qtext sm">${esc(q.text)}</h2>${troccoResult(v)}<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>`;
-      else if (r.kind === 'kanji') main = `<h2 class="qtext sm">${esc(q.text)}</h2>${kanjiResult(v)}`;
-      else if (r.kind === 'balloon') main = `<h2 class="qtext sm">${esc(q.text)}</h2>${balloonResult(v)}`;
-      else main = `<h2 class="qtext sm">${esc(q.text)}</h2><div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>${distHTML(v)}`;
+      if (r.kind === 'bomber') main = t + bomberResult(v);
+      else if (r.kind === 'trocco') main = t + troccoResultHost(v);
+      else if (r.kind === 'kanji') main = t + kanjiResult(v);
+      else if (r.kind === 'balloon') main = t + balloonResult(v);
+      else main = `${t}<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>${distHTML(v)}`;
       return `${hostBar()}${qHead(v, false)}${main}<h3>ランキング TOP5</h3>${lbHTML(v.board, 5, null)}
 <button class="btn gold big" data-act="next">${nextLabel(v)}</button>`;
     }
@@ -1502,32 +1696,32 @@ ${q.type === 'choice' ? choicesStatic(q, null) : '<p class="hint center">入力�
     }
     if (v.phase === 'question') {
       const ans = v.me && v.me.answered;
+      const head = `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>`;
       if (q.type === 'bomber') {
-        const mine = q.turn && q.turn.pid === S.pid;
-        return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>
-<div class="bombrow"><div class="bombwrap" id="bombwrap">${BOMB_SVG}</div><h1 class="qtext sm">${esc(q.text)}</h1></div>${slotsHTML(q)}
-${mine
-    ? '<div class="myturn">あなたの番！ 答えを入力</div><div class="answer-row live"><input id="ans" type="text" maxlength="60" autocomplete="off" placeholder="答えを入力" aria-label="答え"><button class="btn gold" data-act="sendText">答える</button></div>'
-    : `<p class="turn">いまは <b>${q.turn ? esc(q.turn.name) : '-'}</b> さんの番</p>`}
-${wrongsHTML(q)}`;
+        const b = v.me && v.me.bomb;
+        return `${head}${bombRow(q, ' sm')}<p class="center mute">あなたの爆弾！ ${q.need}個答えるとクリア（答えは何度でも）</p>
+<div id="live">${bomberLive(v)}</div>${b && b.done ? '' : answerBox()}`;
       }
       if (q.type === 'trocco') {
-        const mine = ans ? v.me.v : null;
-        return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>
-${trackSVG(q.steps, q.results.length, q.results.length, false)}<h1 class="qtext sm">${esc(q.text)}</h1>
-${ans ? duelHTML(q, 'static', { mine }) : duelHTML(q, 'pick', null)}
-${ans ? '<div class="waitbox"><p class="pulse">選びました。みんなの結果を待っています…</p></div>' : '<p class="hint center">みんなで左右に分かれて、多数派が正解ならトロッコが進みます</p>'}`;
+        const tr = v.me && v.me.tr;
+        const riding = !!tr && tr.alive;
+        return `${head}${histDots(tr, q.steps)}${povSVG(q, {})}<h1 class="qtext sm">${esc(q.text)}</h1>
+${!riding ? '<div class="waitbox"><p class="turn">脱線したので観戦中です。ほかの人の結果を待ちましょう</p></div>'
+    : ans ? `${duelHTML(q, 'chosen', { mine: v.me.v })}<div class="waitbox"><p class="pulse">選びました。みんなを待っています…</p></div>`
+      : `${duelHTML(q, 'pick')}<p class="hint center">あなたのトロッコです。間違えると脱線します</p>`}`;
       }
       if (q.type === 'kanji') {
+        const onTeam = q.team.find((t) => t.pid === S.pid);
         const mine = q.turn && q.turn.pid === S.pid;
-        return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div>${dotsHTML(q.results, q.steps)}<h1 class="qtext sm">${esc(q.text)}</h1>
-${mine
-    ? (ans ? '<div class="waitbox"><p class="pulse">判定中…</p></div>' : '<div class="myturn">あなたの番！ 1問でも間違えると終了</div><div class="answer-row live"><input id="ans" type="text" maxlength="60" autocomplete="off" placeholder="答えを入力" aria-label="答え"><button class="btn gold" data-act="sendText">答える</button></div>')
-    : `<p class="turn">いまは <b>${q.turn ? esc(q.turn.name) : '-'}</b> さんの番</p>`}`;
+        let bottom;
+        if (mine) bottom = ans ? '<div class="waitbox"><p class="pulse">判定中…</p></div>' : `<div class="myturn">あなたの番！ 間違えると交代です</div>${answerBox()}`;
+        else if (onTeam) bottom = onTeam.out ? '<p class="turn">あなたは交代しました。チームを応援しましょう</p>' : `<p class="turn">いまは <b>${q.turn ? esc(q.turn.name) : '-'}</b> さんの番。出番を待ちましょう</p>`;
+        else bottom = `<p class="turn">チーム戦です。いまは <b>${q.turn ? esc(q.turn.name) : '-'}</b> さんが挑戦中（観戦）</p>`;
+        return `${head}${solvedDots(q.solved, q.steps)}${teamHTML(q.team, q.turn && q.turn.pid, S.pid)}<h1 class="qtext sm">${esc(q.text)}</h1>${missesHTML(q)}${bottom}`;
       }
       if (q.type === 'balloon') {
-        return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div><h1 class="qtext sm">${esc(q.text)}</h1>
-<p class="center mute">のこりの風船 <b class="goldtxt">${q.balloons}</b>個</p>${balloonsHTML(q.balloons, q.balloons, true)}
+        return `${head}<h1 class="qtext sm">${esc(q.text)}</h1>
+<p class="center mute">みんなで乗っている気球の風船 <b class="goldtxt">${q.balloons}</b>個</p>${rideSVG(q.balloons, q.balloons)}
 ${ans
     ? `<div class="ans"><span class="mute">あなたの予想</span><b>${v.me.v}％</b></div><div class="waitbox"><p class="pulse">みんなの予想を待っています…</p></div>`
     : '<div class="guess live"><div class="gnum"><input id="ans" type="number" min="0" max="100" inputmode="numeric" value="50" aria-label="予想（％）"><span>％</span></div><input id="rng" type="range" min="0" max="100" value="50" aria-label="スライダー"><button class="btn gold big" data-act="sendNum">この数字で答える</button></div>'}`;
@@ -1540,9 +1734,9 @@ ${ans
       } else if (ans) {
         input = `<div class="ans"><span class="mute">あなたの回答</span><b>${esc(v.me.v)}</b></div>`;
       } else {
-        input = '<div class="answer-row live"><input id="ans" type="text" maxlength="60" autocomplete="off" placeholder="答えを入力" aria-label="答え"><button class="btn gold" data-act="sendText">送信</button></div>';
+        input = answerBox();
       }
-      return `${playBar()}${qHead(v, true)}<div class="timer"><i id="bar"></i></div><h1 class="qtext sm">${esc(q.text)}</h1>${input}
+      return `${head}<h1 class="qtext sm">${esc(q.text)}</h1>${input}
 ${ans ? '<div class="waitbox"><p class="pulse">回答しました。結果を待っています…</p></div>' : ''}`;
     }
     if (v.phase === 'reveal') {
@@ -1550,18 +1744,20 @@ ${ans ? '<div class="waitbox"><p class="pulse">回答しました。結果を待
       const last = me && me.last && me.last.q === v.qIndex ? me.last : null;
       const ok = !!(last && last.ok);
       const wait = `<div class="waitbox"><p class="hint">${v.auto ? 'このあと自動で次に進みます' : 'ホストが次へ進むまでお待ちください'}</p></div>`;
+      const gain = (txt) => `<p class="pts">${txt}</p>`;
       let main;
       if (r.kind === 'bomber') {
-        main = `${bomberResult(v)}<p class="pts">${last && last.pts > 0 ? `あなたの獲得 +${last.pts}点` : 'あなたの獲得 0点'}</p>`;
-      } else if (r.kind === 'kanji') {
-        main = `${kanjiResult(v)}<p class="pts">${last && last.pts > 0 ? `あなたの獲得 +${last.pts}点` : ''}</p>`;
-      } else if (r.kind === 'balloon') {
-        main = `${balloonResult(v)}<p class="pts">${v.me && v.me.answered ? `あなたの予想 ${v.me.v}％ → +${last ? last.pts : 0}点` : '未回答'}</p>`;
+        const n = v.me && v.me.bomb ? v.me.bomb.found.length : 0;
+        main = `${bomberResult(v)}${gain(`あなたは${n}個 → ${last ? last.pts : 0}点`)}`;
       } else if (r.kind === 'trocco') {
-        main = `${troccoResult(v)}<p class="pts">${!last ? '' : ok ? `あなたの選択は正解 +${last.pts}点` : last.pts > 0 ? `+${last.pts}点` : last.answered ? 'あなたの選択は不正解' : '未回答'}</p>`;
+        main = `${troccoResultPlayer(v)}${gain(last && last.pts > 0 ? `+${last.pts}点` : '')}`;
+      } else if (r.kind === 'kanji') {
+        main = `${kanjiResult(v)}${gain(last && last.pts > 0 ? `あなたの獲得 +${last.pts}点` : '')}`;
+      } else if (r.kind === 'balloon') {
+        main = `${balloonResult(v)}${gain(v.me && v.me.answered ? `あなたの予想 ${v.me.v}％ → +${last ? last.pts : 0}点` : '未回答')}`;
       } else {
         const note = !last ? '' : ok ? `+${last.pts}点` : last.answered ? '不正解' : '未回答';
-        main = `<div class="verdict ${ok ? 'ok' : 'ng'}">${ok ? '○' : '×'}</div><p class="pts">${note}</p><div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>`;
+        main = `<div class="verdict ${ok ? 'ok' : 'ng'}">${ok ? '○' : '×'}</div>${gain(note)}<div class="ans"><span class="mute">正解</span><b>${esc(r.show)}</b></div>`;
       }
       return `${playBar()}${qHead(v, false)}${main}
 ${me ? `<p class="center">現在 <b>${rankOf(v.board, me.total)}位</b> / ${v.board.length}人（${me.total}点）</p>` : ''}
@@ -1582,31 +1778,42 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     }
   }
 
-  // 入力欄を消さないため、画面の「内容が変わったとき」だけ描き直す
+  // 入力欄を消さないため、画面の「内容が変わったとき」だけ描き直す。
+  // 変化が頻繁な部分(#live)は、その中身だけを差し替える。
   function keyOf() {
     const v = S.v;
     const m = S.mode;
-    if (m !== 'host' && m !== 'play') return m + ':' + S.editRev + ':' + S.quizzes.map((q) => q.id + q.updatedAt).join() + ':' + S.delArm;
-    if (!v) return m + ':wait';
+    if (m !== 'host' && m !== 'play') return [m + ':' + S.editRev + ':' + S.quizzes.map((q) => q.id + q.updatedAt).join() + ':' + S.delArm, ''];
+    if (!v) return [m + ':wait', ''];
     const arm = S.armClose ? '!' : '';
-    if (v.phase === 'lobby') return m + ':lobby:' + v.players.map((x) => x.id + x.name).join('|') + arm;
+    if (v.phase === 'lobby') return [m + ':lobby:' + v.players.map((x) => x.id + x.name).join('|') + arm, ''];
     if (v.phase === 'question') {
       const q = v.question;
       let ex = '';
-      if (q.type === 'bomber') ex = (q.turn ? q.turn.pid : '') + ':' + q.found.length + ':' + q.wrongs.length;
-      if (q.type === 'kanji') ex = q.turn ? q.turn.pid : '';
-      return `${m}:q:${v.qIndex}:${v.step}:${v.me && v.me.answered ? 1 : 0}:${ex}${arm}`;
+      let live = '';
+      if (q.type === 'bomber') {
+        if (m === 'host') live = q.progress.map((p) => p.name + p.n).join();
+        else { const b = v.me && v.me.bomb; ex = b && b.done ? 'D' : ''; live = b ? b.found.length + ':' + b.wrongs.join('|') : ''; }
+      }
+      if (q.type === 'kanji') ex = (q.turn ? q.turn.pid : '') + ':' + q.team.filter((t) => t.out).length + ':' + q.misses.length;
+      if (q.type === 'trocco') ex = v.me && v.me.tr && v.me.tr.alive ? 'R' : 'S';
+      return [`${m}:q:${v.qIndex}:${v.step}:${v.me && v.me.answered ? 1 : 0}:${ex}${arm}`, live];
     }
-    if (v.phase === 'reveal') return `${m}:r:${v.qIndex}:${v.step}:${v.board.map((b) => b.id + b.total).join()}${arm}`;
-    return m + ':f:' + v.board.map((b) => b.id + b.total).join() + arm;
+    if (v.phase === 'reveal') return [`${m}:r:${v.qIndex}:${v.step}:${v.board.map((b) => b.id + b.total).join()}${arm}`, ''];
+    return [m + ':f:' + v.board.map((b) => b.id + b.total).join() + arm, ''];
   }
   function render(force) {
-    const k = keyOf();
+    const [k, kl] = keyOf();
     if (force || k !== S.lastKey) {
       S.lastKey = k;
+      S.lastLive = kl;
       root.innerHTML = view();
       const a = document.getElementById('ans');
       if (a && a.type === 'text' && S.mode === 'play') { try { a.focus({ preventScroll: true }); } catch (e) { /* noop */ } }
+    } else if (kl !== S.lastLive) {
+      S.lastLive = kl;
+      const el = document.getElementById('live');
+      if (el && S.v && S.v.question) el.innerHTML = bomberLive(S.v);
     }
     tick();
   }
@@ -1623,11 +1830,11 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     const tl = document.getElementById('tleft');
     if (tl) tl.textContent = Math.ceil(left / 1000) + '秒';
     const ac = document.getElementById('acount');
-    if (ac) ac.textContent = `回答 ${v.answered} / ${v.connected}人`;
+    if (ac) ac.textContent = `回答 ${v.answered} / ${q.type === 'trocco' ? q.aliveN : v.connected}人`;
     const bw = document.getElementById('bombwrap');
     if (bw) bw.classList.toggle('low', left < 5000);
-    if (q.type === 'trocco') {
-      const tot = Math.max(1, v.connected);
+    if (q.type === 'trocco' && q.votes) {
+      const tot = Math.max(1, q.aliveN);
       [['vl', 'bl', q.votes.l], ['vr', 'br', q.votes.r]].forEach(([c, b, n]) => {
         const ce = document.getElementById(c);
         const be = document.getElementById(b);
@@ -1819,11 +2026,12 @@ ${podiumHTML(v.board)}${lbHTML(v.board, 50, S.pid)}
     const cur = S.v;
     if (S.sending || !cur || cur.phase !== 'question') return;
     if (cur.question.type !== 'bomber' && cur.me && cur.me.answered) return;
+    if (cur.question.type === 'bomber' && cur.me && cur.me.bomb && cur.me.bomb.done) return;
     if (typeof v === 'string' && !v.trim()) return toast('答えを入力してください');
     S.sending = true;
     try {
       const j = await api(`/api/rooms/${S.code}/answer`, { pid: S.pid, token: S.token, v });
-      if (j.result === 'ng') toast('ざんねん！ もう一度');
+      if (j.result === 'ng') toast('ちがうみたい… もう一度');
       else if (j.result === 'ok') toast('正解！');
       const a = document.getElementById('ans');
       if (a) { a.value = ''; a.focus(); }
@@ -1957,15 +2165,6 @@ function eventsHandler(req, res, room, url) {
       if (p) p.conns = Math.max(0, p.conns - 1);
     }
     if (!rooms.has(room.code)) return;
-    // 順番待ちの人が切断したら、次の人へ回す
-    if (room.phase === 'question' && curItem(room).type === 'bomber' && room.bomber.turnPid === client.pid) {
-      room.bomber.turnPid = nextTurn(room, client.pid);
-      botTurn(room);
-    }
-    if (room.phase === 'question' && curItem(room).type === 'kanji' && room.run.turnPid === client.pid) {
-      room.run.turnPid = nextTurn(room, client.pid);
-      botKanji(room);
-    }
     broadcast(room);
     maybeEarlyReveal(room);
     if (room.auto && ![...room.clients].some((c) => c.role === 'player')) {
@@ -2002,7 +2201,7 @@ async function handle(req, res) {
     const room = makeRoom(sanitizeQuiz(set));
     room.auto = true;
     const me = addPlayer(room, clean(body.name, 12) || 'あなた', {});
-    for (let i = 0; i < 3; i++) addBot(room);
+    for (let i = 0; i < 4; i++) addBot(room);
     return json(res, 200, { code: room.code, pid: me.id, token: me.token, name: me.name });
   }
 
@@ -2040,15 +2239,16 @@ async function handle(req, res) {
       if (Date.now() - room.startedAt > it.limitSec * 1000 + GRACE_MS) throw err('時間切れです');
 
       if (it.type === 'bomber') {
-        if (room.bomber.turnPid !== pl.id) throw err('あなたの番ではありません');
         const t = clean(body.v, 60);
         if (!t) throw err('答えを入力してください');
         const r = bomberTry(room, pl, t);
-        if (r === 'dup') throw err('それはもう出ています');
+        if (r === 'dup') throw err('それはもう出しています');
+        if (r === 'done') throw err('クリア済みです。ほかの人を待ちましょう');
         return json(res, 200, { ok: true, result: r });
       }
 
       if (it.type === 'kanji' && room.run.turnPid !== pl.id) throw err('あなたの番ではありません');
+      if (it.type === 'trocco' && !(pl.tr && pl.tr.alive)) throw err('脱線したので、このステージは観戦です');
       if (room.cur.has(pl.id)) throw err('回答済みです');
       let v = body.v;
       if (it.type === 'choice' || it.type === 'trocco' || it.type === 'balloon') {
@@ -2087,15 +2287,8 @@ async function handle(req, res) {
           broadcast(room);
           break;
         case 'pass':
-          if (room.phase === 'question' && curItem(room).type === 'bomber') {
-            room.bomber.turnPid = nextTurn(room, room.bomber.turnPid);
-            broadcast(room);
-            botTurn(room);
-          } else if (room.phase === 'question' && curItem(room).type === 'kanji' && !room.cur.size) {
-            room.run.turnPid = nextTurn(room, room.run.turnPid);
-            broadcast(room);
-            botKanji(room);
-          }
+          // 漢字: 離席などで答えが来ないとき、時間切れ扱いにして交代させる
+          if (room.phase === 'question' && curItem(room).type === 'kanji') reveal(room);
           break;
         case 'close':
           closeRoom(room);
